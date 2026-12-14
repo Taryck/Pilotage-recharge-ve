@@ -126,3 +126,12 @@ La durée de conservation des événements dans le Journal de bord dépend de la
 Lancer `python -m pip install pytest && python -m pytest -q tests`. Le dépôt contient des tests du planner, de l'import du simulateur **et du contrôleur avec un faux runtime HA** (planification itérative, commandes concurrentes, acquittements, arrêt, snapshots, redémarrage, erreurs). Les tests sont aussi définis dans `.github/workflows/tests.yml`.
 
 **Le chargement et le comportement de cette nouvelle version sur une instance Home Assistant réelle ne sont pas encore validés.** Faire d'abord un essai sur le parking simulé et vérifier les journaux, les courants et les commandes. Aucun test logiciel ne remplace la validation des protections électriques.
+
+
+## 0.5.0 — Sidebar dashboard (development)
+
+FR : panneau Pilotage VE réservé aux administrateurs : consommations empilées par phase, seuils, consignes mémorisées et journal des décisions.
+
+EN: Admin sidebar with stacked phase currents, thresholds, saved setpoints and decision audit.
+
+Validation Home Assistant réelle encore nécessaire / Real Home Assistant validation still required.
