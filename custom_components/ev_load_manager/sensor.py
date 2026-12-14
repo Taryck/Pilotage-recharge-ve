@@ -201,6 +201,9 @@ class InstallationStatus(SensorEntity):
         d = {**self.entry.data, **self.entry.options}
         currents = {p: current_in_amp(self.hass, d.get(f"{CONF_CURRENT_PREFIX}{p}"))
                     for p in PHASES}
+        controller = getattr(self.entry.runtime_data, "controller", None)
+        if controller:
+            d.update(controller.manual_limits)
         limits = {p: float(d[f"{CONF_THRESHOLD_PREFIX}{p}"]) for p in PHASES}
         return currents, limits
 

@@ -74,10 +74,11 @@ class LoadController:
         self._last_error: str | None = None
         self._last_notification: str | None = None
         self.audit = deque(maxlen=200)
+        self.manual_limits = dict(getattr(self.runtime, 'manual_limits', {}))
         self._previous_overload = None
 
     def _options(self) -> dict:
-        return {**self.entry.data, **self.entry.options}
+        return {**self.entry.data, **self.entry.options, **self.manual_limits}
 
     def _setting(self, key, default):
         return self._options().get(key, default)
@@ -183,7 +184,7 @@ class LoadController:
         )
 
     async def _persist(self):
-        await self.runtime.store.async_save({"snapshots": self.runtime.snapshots})
+        await self.runtime.store.async_save({"snapshots": self.runtime.snapshots, "manual_limits": self.manual_limits})
         self.hass.bus.async_fire(
             "ev_load_manager_snapshot_updated", {"entry_id": self.entry.entry_id}
         )

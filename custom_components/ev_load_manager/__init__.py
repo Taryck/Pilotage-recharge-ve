@@ -24,6 +24,7 @@ class Runtime:
     store: Store
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     controller: LoadController | None = None
+    manual_limits: dict = field(default_factory=dict)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -49,12 +50,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.exception("Could not read saved charge settings")
         # Never silently discard recovery settings on a corrupted store.
         raise ConfigEntryNotReady("Saved charge settings could not be read") from exc
-    runtime = Runtime(store=store, snapshots=snapshots)
+    runtime = Runtime(store=store, snapshots=snapshots, manual_limits=(saved or {}).get('manual_limits', {}))
     entry.runtime_data = runtime
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     runtime.controller = LoadController(hass, entry)
     await runtime.controller.async_start()
+    from .dashboard import register
+    await register(hass, entry)
     return True
 
 
@@ -66,4 +69,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = entry.runtime_data
     if runtime.controller:
         await runtime.controller.async_stop()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        from .dashboard import unregister
+        unregister(hass, entry)
+    return unloaded
