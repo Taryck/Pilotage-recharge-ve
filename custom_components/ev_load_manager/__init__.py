@@ -55,6 +55,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     runtime.controller = LoadController(hass, entry)
     await runtime.controller.async_start()
+    from .dashboard import register
+    await register(hass, entry)
     return True
 
 
@@ -66,4 +68,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = entry.runtime_data
     if runtime.controller:
         await runtime.controller.async_stop()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        from .dashboard import unregister
+        unregister(hass, entry)
+    return unloaded
