@@ -74,6 +74,7 @@ class LoadController:
         self._last_error: str | None = None
         self._last_notification: str | None = None
         self.audit = deque(maxlen=200)
+        self.dashboard_audit = deque(maxlen=200)
         self.manual_limits = dict(getattr(self.runtime, 'manual_limits', {}))
         self._previous_overload = None
 
@@ -152,6 +153,9 @@ class LoadController:
             **data,
         }
         self.audit.append(entry)
+        # Preserve operational events even when a large virtual plan has many steps.
+        if event not in ("calculation_step", "physical_progress", "calculation_start"):
+            self.dashboard_audit.append(entry)
         _LOGGER.info("EV Load Manager | %s | %s", event, data)
         self.hass.bus.async_fire("ev_load_manager_audit", entry)
         # Home Assistant logbook persists operational traces in Recorder.
@@ -184,7 +188,11 @@ class LoadController:
         )
 
     async def _persist(self):
-        await self.runtime.store.async_save({"snapshots": self.runtime.snapshots, "manual_limits": self.manual_limits})
+        await self.runtime.store.async_save({
+            "snapshots": self.runtime.snapshots,
+            "manual_limits": self.manual_limits,
+            "manual_limits_revision": getattr(self.runtime, "manual_limits_revision", None),
+        })
         self.hass.bus.async_fire(
             "ev_load_manager_snapshot_updated", {"entry_id": self.entry.entry_id}
         )

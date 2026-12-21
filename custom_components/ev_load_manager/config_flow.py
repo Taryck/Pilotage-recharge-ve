@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 from types import MappingProxyType
+from uuid import uuid4
 from homeassistant.config_entries import ConfigSubentry
 
 import voluptuous as vol
@@ -14,7 +15,7 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_CHARGER_NAME, CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX,
     CONF_MIN, CONF_SETPOINT, CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX,
-    DOMAIN, PHASES, SUBENTRY_TYPE_CHARGER,
+    DOMAIN, PHASES, SUBENTRY_TYPE_CHARGER, CONF_LIMIT_REVISION,
     CONF_ACK_TIMEOUT, CONF_CONTROL_INTERVAL, CONF_SETTLE_DELAY,
     DEFAULT_ACK_TIMEOUT, DEFAULT_CONTROL_INTERVAL,
     DEFAULT_SETTLE_DELAY,
@@ -238,8 +239,16 @@ class EvLoadManagerOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            # Saving native options explicitly supersedes dashboard overrides,
+            # even if the user re-enters the original configured limit.
+            return self.async_create_entry(
+                title="", data={**user_input, CONF_LIMIT_REVISION: uuid4().hex}
+            )
         d = {**self.config_entry.data, **self.config_entry.options}
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        controller = getattr(runtime, "controller", None)
+        if controller is not None:
+            d.update(controller.manual_limits)
         schema = {}
         for phase in PHASES:
             key = f"{CONF_CURRENT_PREFIX}{phase}"

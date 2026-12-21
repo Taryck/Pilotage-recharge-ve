@@ -11,8 +11,9 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .const import DOMAIN, CONF_LIMIT_REVISION
 from .controller import LoadController
+from .dashboard_model import saved_manual_limits
 
 PLATFORMS = ["sensor"]
 STORAGE_VERSION = 1
@@ -25,6 +26,7 @@ class Runtime:
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     controller: LoadController | None = None
     manual_limits: dict = field(default_factory=dict)
+    manual_limits_revision: str | None = None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -46,11 +48,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 for key, value in snapshots.items()
             ):
                 raise ValueError("Invalid saved charger snapshot")
+        revision = entry.options.get(CONF_LIMIT_REVISION)
+        limits = saved_manual_limits(saved or {}, revision)
     except Exception as exc:
         _LOGGER.exception("Could not read saved charge settings")
         # Never silently discard recovery settings on a corrupted store.
         raise ConfigEntryNotReady("Saved charge settings could not be read") from exc
-    runtime = Runtime(store=store, snapshots=snapshots, manual_limits=(saved or {}).get('manual_limits', {}))
+    runtime = Runtime(store=store, snapshots=snapshots, manual_limits=limits,
+                      manual_limits_revision=revision)
     entry.runtime_data = runtime
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
