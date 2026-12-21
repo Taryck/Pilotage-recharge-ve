@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.4.0 : calcul itératif complet avant la vague, consignes agrégées et journal détaillé.**
+**Version 0.5.1 : tableau de bord Pilotage VE, historique par phase, journal latéral et accès au paramétrage.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,21 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Tableau de bord Pilotage VE — version 0.5.1
+
+Le panneau **Pilotage VE** dans la barre latérale est réservé aux administrateurs Home Assistant. Il permet de choisir une installation, réelle ou simulée, sans mélanger leurs mesures et leurs commandes.
+
+- **L1, L2, L3** : trois cartes indiquent le courant total mesuré (A), la limite (A), la marge ou le dépassement (A). Les surcharges sont signalées en rouge.
+- **Historique des intensités** : trois graphiques temporels avec une couleur propre à chaque borne, empilement de leurs courants mesurés, autres consommations en gris, courbe du courant total mesuré et limite en rouge. Le survol affiche les mesures ; les plages 5, 15 et 30 minutes sont disponibles. Une mesure indisponible est représentée comme telle, jamais comme une consommation nulle.
+- **Bornes pilotées** : tableau avec état, consigne initiale mémorisée, consigne actuelle et mesures L1/L2/L3 en ampères. Les consignes modifiées sont mises en évidence. Les champs et boutons permettent de modifier une consigne ou une limite sans recharger l'intégration. Une commande en attente doit être confirmée ou traitée avant d'en envoyer une nouvelle à cette borne. L'automate reste actif : il peut corriger une consigne manuelle lorsque nécessaire.
+- **Journal des décisions** : colonne de droite sur grand écran (sous le tableau sur mobile), événements opérationnels récents, commandes, confirmations, erreurs et corrections. Le détail des calculs de l'automate est disponible séparément pour ne pas masquer les événements importants.
+- **Paramétrage** : le bouton ouvre un récapitulatif des capteurs de courant total de l'installation et des entités de chaque borne. Les boutons de configuration ouvrent la page native de l'intégration dans Home Assistant, où modifier les capteurs de phase, ajouter, reconfigurer ou supprimer une sous-entrée de borne. Les changements structurels rechargent l'intégration.
+- **Langue** : interface entièrement en français ou en anglais selon la langue Home Assistant, sans libellé bilingue.
+
+Les courants sont échantillonnés toutes les 5 secondes par le serveur, même lorsque le tableau de bord est fermé. Cet historique de 30 minutes et le journal opérationnel récent (200 événements maximum par installation) sont en mémoire : ils repartent à zéro au chargement ou rechargement. Le tableau ne reconstitue pas l'historique antérieur depuis le Recorder. Le Journal de bord Home Assistant conserve sa propre durée de rétention.
+
+Les limites modifiées depuis le tableau de bord sont enregistrées dans le stockage de l'intégration. Une confirmation ultérieure des options natives rend leurs valeurs prioritaires. Les commandes de consigne suivent les mêmes règles et contrôles que le pilotage ; les modifier peut provoquer des corrections automatiques. Utiliser une installation simulée pour les essais.
 
 ## Configuration de l'installation
 
@@ -123,15 +138,12 @@ La durée de conservation des événements dans le Journal de bord dépend de la
 
 ## Tests et limites
 
-Lancer `python -m pip install pytest && python -m pytest -q tests`. Le dépôt contient des tests du planner, de l'import du simulateur **et du contrôleur avec un faux runtime HA** (planification itérative, commandes concurrentes, acquittements, arrêt, snapshots, redémarrage, erreurs). Les tests sont aussi définis dans `.github/workflows/tests.yml`.
+Lancer `python -m pip install pytest && python -m pytest -q tests`. Le dépôt contient des tests du planner, de l'import du simulateur **et du contrôleur avec un faux runtime HA** (planification itérative, commandes concurrentes, acquittements, arrêt, snapshots, redémarrage, erreurs). Les tests couvrent également le modèle du tableau de bord, les historiques, la validation des commandes manuelles et la priorité des réglages natifs. Un test Chromium vérifie le panneau avec 20 bornes, le journal, les graphiques, les commandes, les installations, les deux langues et la disposition mobile. Les tests sont définis dans `.github/workflows/tests.yml`.
 
-**Le chargement et le comportement de cette nouvelle version sur une instance Home Assistant réelle ne sont pas encore validés.** Faire d'abord un essai sur le parking simulé et vérifier les journaux, les courants et les commandes. Aucun test logiciel ne remplace la validation des protections électriques.
+Pour reproduire le test navigateur : `npm install --no-save playwright@1.56.1 && npx playwright install --with-deps chromium && node tests/test_dashboard_frontend.cjs`.
 
+Le test d’intégration `tests/ha_smoke.py` démarre une instance locale isolée de Home Assistant Core 2025.12.5 avec des entités virtuelles. Il vérifie la création native d’une installation et d’une borne, les droits administrateur, le chargement du module JavaScript, l’historique WebSocket, les commandes manuelles, la réduction automatique en cas de surcharge et son acquittement dans le journal, puis le rechargement et le déchargement.
 
-## 0.5.0 — Sidebar dashboard (development)
+Pour le reproduire dans un environnement Python 3.13 séparé : `python -m pip install homeassistant==2025.12.5 home-assistant-frontend==20251203.3 && python tests/ha_smoke.py`.
 
-FR : panneau Pilotage VE réservé aux administrateurs : consommations empilées par phase, seuils, consignes mémorisées et journal des décisions.
-
-EN: Admin sidebar with stacked phase currents, thresholds, saved setpoints and decision audit.
-
-Validation Home Assistant réelle encore nécessaire / Real Home Assistant validation still required.
+**La version 0.5.1 a été testée sur cette instance locale isolée, pas sur une installation électrique réelle.** Faire d'abord un essai sur le parking simulé et vérifier les journaux, les courants et les commandes. Aucun test logiciel ne remplace la validation des protections électriques.

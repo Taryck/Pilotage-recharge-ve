@@ -1,13 +1,14 @@
 {
   "domain": "ev_load_manager",
   "name": "Gestion de recharge VE",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "documentation": "https://github.com/Taryck/Pilotage-recharge-ve",
   "issue_tracker": "https://github.com/Taryck/Pilotage-recharge-ve/issues",
   "codeowners": [
     "@Taryck"
   ],
   "config_flow": true,
+  "dependencies": ["panel_custom"],
   "iot_class": "local_push",
   "integration_type": "hub",
   "requirements": []

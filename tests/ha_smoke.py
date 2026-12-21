@@ -1,0 +1,210 @@
+"""Opt-in integration smoke test against an actual Home Assistant Core.
+
+Run in an isolated Python 3.13 environment:
+  pip install homeassistant==2025.12.5 home-assistant-frontend==20251203.3
+  python tests/ha_smoke.py
+
+The test starts a temporary local HA instance, creates only virtual entities
+and config entries through HA's real flows, and exercises the real WebSocket
+API. No external Home Assistant instance or physical device is contacted.
+"""
+import asyncio
+from pathlib import Path
+import shutil
+import socket
+import tempfile
+from unittest.mock import patch
+
+import ifaddr
+
+import aiohttp
+from homeassistant import bootstrap
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.runner import RuntimeConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+PHASES = ("l1", "l2", "l3")
+
+
+def prepare_config(directory):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    custom = directory / "custom_components"
+    shutil.copytree(ROOT / "custom_components" / "ev_load_manager", custom / "ev_load_manager",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (directory / "configuration.yaml").write_text(f"""
+homeassistant:
+  name: Dashboard smoke test
+  unit_system: metric
+  country: FR
+  time_zone: Europe/Paris
+  latitude: 0
+  longitude: 0
+  elevation: 0
+http:
+  server_host: 127.0.0.1
+  server_port: {port}
+frontend:
+input_number:
+  virtual_setpoint:
+    min: 6
+    max: 32
+    step: 1
+    initial: 16
+    unit_of_measurement: A
+input_select:
+  virtual_control:
+    options: ['Charging', 'Stopped']
+    initial: 'Stopped'
+""", encoding="utf-8")
+    return port
+
+
+async def wait_for(predicate, seconds=20):
+    for _ in range(seconds * 10):
+        if predicate():
+            return
+        await asyncio.sleep(.1)
+    raise AssertionError("Home Assistant state did not converge")
+
+
+async def connect(session, url, hass, name, group):
+    user = await hass.auth.async_create_user(name, group_ids=[group])
+    token = await hass.auth.async_create_refresh_token(user, client_id=url + "/")
+    access = hass.auth.async_create_access_token(token)
+    ws = await session.ws_connect(url.replace("http:", "ws:") + "/api/websocket")
+    assert (await ws.receive_json())["type"] == "auth_required"
+    await ws.send_json({"type": "auth", "access_token": access})
+    response = await ws.receive_json()
+    assert response["type"] == "auth_ok", response
+    return ws
+
+
+async def request(ws, message, number):
+    await ws.send_json({"id": number, **message})
+    response = await asyncio.wait_for(ws.receive_json(), 15)
+    assert response["id"] == number, response
+    return response
+
+
+async def run(directory, port):
+    hass = await bootstrap.async_setup_hass(RuntimeConfig(config_dir=str(directory), log_no_color=True))
+    assert hass is not None
+    try:
+        await hass.async_start()
+        assert "frontend" in hass.config.components, hass.config.components
+        for phase in PHASES:
+            hass.states.async_set(f"sensor.virtual_total_{phase}", 28 if phase == "l1" else 0,
+                                  {"unit_of_measurement": "A", "device_class": "current"})
+        hass.states.async_set("sensor.virtual_charger_l1", 0, {"unit_of_measurement": "A", "device_class": "current"})
+        config = {f"current_{p}": f"sensor.virtual_total_{p}" for p in PHASES}
+        config.update({f"max_{p}": 60 for p in PHASES})
+        config.update(ack_timeout=6, control_interval=1, settle_delay=1)
+        flow = await hass.config_entries.flow.async_init("ev_load_manager", context={"source": "user"})
+        assert flow["type"] == "form", flow
+        result = await hass.config_entries.flow.async_configure(flow["flow_id"], config)
+        assert result["type"] == "create_entry", result
+        entry = result["result"]
+        assert entry.state == ConfigEntryState.LOADED, entry.state
+        # The real native add-charger subentry form.
+        charger = {"name": "Borne virtuelle", "current_l1": "sensor.virtual_charger_l1",
+                   "setpoint": "input_number.virtual_setpoint", "control_entity": "input_select.virtual_control",
+                   "start_value": "Charging", "stop_value": "Stopped", "min_current": 6, "max_current": 32}
+        flow = await hass.config_entries.subentries.async_init((entry.entry_id, "charger"), context={"source": "user"})
+        assert flow["type"] == "form", flow
+        result = await hass.config_entries.subentries.async_configure(flow["flow_id"], charger)
+        assert result["type"] == "create_entry", result
+        # The add-subentry listener reloads the integration and its dashboard.
+        await hass.async_block_till_done()
+        await wait_for(lambda: entry.state == ConfigEntryState.LOADED and len(entry.subentries) == 1)
+        sub = next(iter(entry.subentries.values()))
+        url = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            admin = await connect(session, url, hass, "Dashboard admin", GROUP_ID_ADMIN)
+            ordinary = await connect(session, url, hass, "Dashboard user", GROUP_ID_USER)
+            try:
+                panels = await request(admin, {"type": "get_panels"}, 1)
+                assert panels["success"] and "ev-load-manager" in panels["result"], panels
+                assert panels["result"]["ev-load-manager"]["require_admin"]
+                denied = await request(ordinary, {"type": "ev_load_manager/dashboard"}, 1)
+                assert not denied["success"], denied
+                denied = await request(ordinary, {"type": "ev_load_manager/history", "entry": entry.entry_id}, 2)
+                assert not denied["success"], denied
+                denied = await request(ordinary, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"limit","target":"l1","value":35},3)
+                assert not denied["success"], denied
+                async with session.get(url + "/ev_load_manager_static/panel.js?v=0.5.1") as resp:
+                    assert resp.status == 200 and "ev-load-manager-panel" in await resp.text()
+                snap = await request(admin, {"type": "ev_load_manager/dashboard"}, 2)
+                row = snap["result"][0]
+                assert snap["success"] and row["l1_current_a"] == 28 and row["l1_threshold_a"] == 60
+                assert row["rows"][0]["id"] == sub.subentry_id and row["rows"][0]["l2_current_a"] == 0
+                history = await request(admin, {"type":"ev_load_manager/history","entry":entry.entry_id},3)
+                assert history["success"] and history["result"]["points"]
+                initial = history["result"]
+                # Dashboard limit + existing real controller service path.
+                applied = await request(admin, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"limit","target":"l1","value":45},4)
+                assert applied["success"], applied
+                applied = await request(admin, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"setpoint","target":sub.subentry_id,"value":12},5)
+                assert applied["success"], applied
+                await wait_for(lambda: float(hass.states.get("input_number.virtual_setpoint").state) == 12)
+                await wait_for(lambda: not entry.runtime_data.controller.pending)
+                # The actual HA controller must react to a measured overload,
+                # not just accept the manual WebSocket commands.
+                await hass.services.async_call("input_select", "select_option", {
+                    "entity_id": "input_select.virtual_control", "option": "Charging"}, blocking=True)
+                hass.states.async_set("sensor.virtual_charger_l1", 12, {"unit_of_measurement": "A", "device_class": "current"})
+                hass.states.async_set("sensor.virtual_total_l1", 51, {"unit_of_measurement": "A", "device_class": "current"})
+                await wait_for(lambda: float(hass.states.get("input_number.virtual_setpoint").state) == 6)
+                hass.states.async_set("sensor.virtual_charger_l1", 6, {"unit_of_measurement": "A", "device_class": "current"})
+                hass.states.async_set("sensor.virtual_total_l1", 45, {"unit_of_measurement": "A", "device_class": "current"})
+                await wait_for(lambda: not entry.runtime_data.controller.pending)
+                journal = await request(admin, {"type": "ev_load_manager/dashboard"}, 6)
+                events = journal["result"][0]["operational_events"]
+                assert any(e["event"] == "overload" for e in events), events
+                assert any(e["event"] == "command" and e["target"] == 6 for e in events), events
+                assert any(e["event"] == "acknowledged" and e["target"] == 6 for e in events), events
+                await asyncio.sleep(5.2)
+                delta = await request(admin, {"type":"ev_load_manager/history","entry":entry.entry_id,"stream":initial["stream"],"after":initial["seq"]},7)
+                assert delta["success"] and not delta["result"]["reset"] and delta["result"]["points"], delta
+                assert delta["result"]["points"][-1]["limit"][0] == 45
+                # Native options show effective value and supersede a prior override.
+                options_flow = await hass.config_entries.options.async_init(entry.entry_id, context={"source":"user"})
+                assert options_flow["type"] == "form", options_flow
+                assert options_flow["data_schema"]({**config, "max_l1":45})["max_l1"] == 45
+                options_result = await hass.config_entries.options.async_configure(options_flow["flow_id"], {**config,"max_l1":55})
+                assert options_result["type"] == "create_entry", options_result
+                await hass.async_block_till_done()
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data.controller._options()["max_l1"] == 55)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"},8)
+                assert snap["result"][0]["l1_threshold_a"] == 55, snap
+                reset = await request(admin, {"type":"ev_load_manager/history","entry":entry.entry_id,"stream":initial["stream"],"after":initial["seq"]},9)
+                assert reset["result"]["reset"], reset
+                print("Home Assistant smoke test passed: real config flow, charger creation, admin rights, static panel, WebSocket history, manual commands, automatic overload correction, audit and options reload.")
+            finally:
+                await admin.close()
+                await ordinary.close()
+        # Verify the panel and sampling disappear on final unload.
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert not hass.data.get("ev_load_manager_dashboard_histories")
+        assert "ev-load-manager" not in hass.data.get("frontend_panels", {})
+    finally:
+        await hass.async_stop(force=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="ev-manager-ha-smoke-") as directory:
+        path = Path(directory)
+        port = prepare_config(path)
+        # No discovery or privileged network adapter enumeration is needed for
+        # a localhost-only test. Keep the actual HTTP and WebSocket servers.
+        try:
+            ifaddr.get_adapters()
+        except OSError:
+            loopback = ifaddr.Adapter("lo", "lo", [ifaddr.IP("127.0.0.1", 8, "lo")], index=1)
+            with (patch("ifaddr.get_adapters", return_value=[loopback]),
+                  patch("homeassistant.components.network.util.async_get_source_ip", return_value="127.0.0.1")):
+                asyncio.run(run(path, port))
+        else:
+            asyncio.run(run(path, port))

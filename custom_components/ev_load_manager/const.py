@@ -19,3 +19,6 @@ CONF_SETTLE_DELAY = "settle_delay"
 DEFAULT_ACK_TIMEOUT = 6.0
 DEFAULT_CONTROL_INTERVAL = 1.0
 DEFAULT_SETTLE_DELAY = 1.0
+
+# Revision of native options; invalidates old dashboard limit overrides.
+CONF_LIMIT_REVISION = "manual_limits_revision"
