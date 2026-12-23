@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.1 : tableau de bord Pilotage VE, historique par phase, journal latéral et accès au paramétrage.**
+**Version 0.5.2 : correction du panneau latéral vide, historique par phase, journal et paramétrage.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -15,7 +15,13 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
 
-## Tableau de bord Pilotage VE — version 0.5.1
+## Correction 0.5.2
+
+Home Assistant charge le module puis crée dynamiquement le panneau avec `document.createElement`. En 0.5.1 le constructeur modifiait l'attribut HTML réfléchi `lang`, ce qui pouvait entraîner le rejet du composant par Chromium et un écran blanc. La langue est désormais conservée dans un champ JavaScript indépendant. Le panneau affiche également un état de chargement, les erreurs de connexion et son numéro de version.
+
+Après la mise à jour HACS, redémarrer Home Assistant puis recharger la page (Ctrl+F5 si nécessaire) : le module JavaScript est servi avec un nouveau paramètre de version. Le test Chromium reproduit l'ordre natif de chargement : module, création dynamique, affectation des propriétés HA, insertion dans le DOM.
+
+## Tableau de bord Pilotage VE
 
 Le panneau **Pilotage VE** dans la barre latérale est réservé aux administrateurs Home Assistant. Il permet de choisir une installation, réelle ou simulée, sans mélanger leurs mesures et leurs commandes.
 
@@ -146,4 +152,4 @@ Le test d’intégration `tests/ha_smoke.py` démarre une instance locale isolé
 
 Pour le reproduire dans un environnement Python 3.13 séparé : `python -m pip install homeassistant==2025.12.5 home-assistant-frontend==20251203.3 && python tests/ha_smoke.py`.
 
-**La version 0.5.1 a été testée sur cette instance locale isolée, pas sur une installation électrique réelle.** Faire d'abord un essai sur le parking simulé et vérifier les journaux, les courants et les commandes. Aucun test logiciel ne remplace la validation des protections électriques.
+**La version 0.5.1 a été testée sur cette instance locale isolée, pas sur une installation électrique réelle.** La version 0.5.2 ajoute la correction du cycle de vie du panneau et sa régression navigateur. Faire d'abord un essai sur le parking simulé et vérifier les journaux, les courants et les commandes. Aucun test logiciel ne remplace la validation des protections électriques.

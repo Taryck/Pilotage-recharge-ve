@@ -1,6 +1,7 @@
 /* Browser test of the actual web component against a fake HA WebSocket. */
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const {version} = require("../custom_components/ev_load_manager/manifest.json");
 const { chromium } = require("playwright");
 
 (async () => {
@@ -12,8 +13,34 @@ const { chromium } = require("playwright");
   try {
     const page = await browser.newPage({viewport:{width:1600,height:1040}});
     page.on("pageerror",err=>errors.push(err.message));
-    await page.setContent('<style>body{margin:0;background:#f3f5f8}aside.shell{width:240px;position:fixed;inset:0 auto 0 0;background:white;border-right:1px solid #ddd;padding:24px;box-sizing:border-box;font:16px Arial;color:#333}article.shell{margin-left:240px}</style><aside class="shell">Home Assistant<hr>Pilotage VE</aside><article class="shell"><ev-load-manager-panel></ev-load-manager-panel></article>');
-    await page.addScriptTag({path:path.resolve(__dirname,"../custom_components/ev_load_manager/frontend/panel.js")});
+    await page.setContent('<style>body{margin:0;background:#f3f5f8}aside.shell{width:240px;position:fixed;inset:0 auto 0 0;background:white;border-right:1px solid #ddd;padding:24px;box-sizing:border-box;font:16px Arial;color:#333}article.shell{margin-left:240px}</style><aside class="shell">Home Assistant<hr>Pilotage VE</aside><article class="shell"></article>');
+    // Home Assistant loads the module before it creates the element.
+    await page.addScriptTag({path:path.resolve(__dirname,"../custom_components/ev_load_manager/frontend/panel.js"),type:"module"});
+    await page.evaluate(()=>customElements.whenDefined("ev-load-manager-panel"));
+    // The host may also attach the element before hass is available. The
+    // startup state and a WebSocket failure must not result in a blank panel.
+    await page.evaluate(()=>{
+      const panel=document.createElement("ev-load-manager-panel");
+      document.querySelector("article.shell").appendChild(panel);
+    });
+    await page.getByText("Chargement du tableau de bord…",{exact:true}).waitFor();
+    assert.ok(await page.getByText("v"+version,{exact:true}).isVisible());
+    assert.ok(await page.getByRole("button",{name:"Paramétrage"}).isDisabled());
+    await page.evaluate(()=>{
+      document.querySelector("ev-load-manager-panel").hass={language:"fr",callWS:async()=>{throw new Error("WebSocket indisponible");}};
+    });
+    await page.getByText("WebSocket indisponible",{exact:true}).waitFor();
+    await page.evaluate(()=>{
+      document.querySelector("ev-load-manager-panel").hass={language:"fr",callWS:async()=>[]};
+    });
+    await page.getByText("Aucune installation configurée.",{exact:true}).waitFor();
+    assert.equal(await page.getByText("WebSocket indisponible",{exact:true}).count(),0);
+    assert.ok(await page.evaluate(()=>{
+      const panel=document.querySelector("ev-load-manager-panel");
+      panel.remove();
+      return panel.timer===null && panel.resizeObserver===null;
+    }));
+    assert.deepEqual(errors,[]);
     await page.evaluate(()=>{
       const now=Date.now();
       const charger=(i)=>({
@@ -49,7 +76,10 @@ const { chromium } = require("playwright");
       const points=Array.from({length:60},(_,i)=>makePoint(i+1));
       points[24].total[0]=null;points[24].chargers.charger_0[0]=null; // explicit gap
       window.entries=[entry,physical];window.points=points;window.commands=[];
-      const panel=document.querySelector("ev-load-manager-panel");
+      const panel=document.createElement("ev-load-manager-panel");
+      if (!(panel instanceof customElements.get("ev-load-manager-panel")) || !panel.shadowRoot) {
+        throw new Error("Custom panel construction failed: expected an upgraded element with Shadow DOM");
+      }
       window.api={language:"fr",callWS:async msg=>{
         window.commands.push(msg);
         if(msg.type.endsWith("/dashboard"))return structuredClone(window.entries);
@@ -66,7 +96,9 @@ const { chromium } = require("playwright");
           c.setpoint=msg.value;c.pending={action:"reduce",target:msg.value};return {};
         }
       }};
-      panel.hass=window.api;
+      // Match HA's native create → assign props → append sequence.
+      Object.assign(panel,{hass:window.api,panel:{config:{}},narrow:false,route:{path:"/ev-load-manager",prefix:""}});
+      document.querySelector("article.shell").appendChild(panel);
     });
     await page.getByText("Pilotage recharge VE",{exact:true}).waitFor();
     await page.waitForFunction(()=>document.querySelector("ev-load-manager-panel").shadowRoot.querySelectorAll("svg path.total").length>=3);
@@ -128,6 +160,6 @@ const { chromium } = require("playwright");
     assert.ok(await page.locator(".scroll").evaluate(el=>el.scrollWidth>el.clientWidth));
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
     assert.deepEqual(errors,[]);
-    console.log("Dashboard browser test passed: real curves, history cursor, 20 chargers, journal, controls, configuration, languages and mobile.");
+    console.log("Dashboard browser test passed: native construction, startup, recovery, version, real curves, history cursor, 20 chargers, journal, controls, configuration, languages and mobile.");
   } finally {await browser.close();}
 })().catch(err=>{console.error(err);process.exitCode=1;});
