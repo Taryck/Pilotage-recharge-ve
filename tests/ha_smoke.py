@@ -9,6 +9,7 @@ and config entries through HA's real flows, and exercises the real WebSocket
 API. No external Home Assistant instance or physical device is contacted.
 """
 import asyncio
+import json
 from pathlib import Path
 import shutil
 import socket
@@ -127,15 +128,21 @@ async def run(directory, port):
             try:
                 panels = await request(admin, {"type": "get_panels"}, 1)
                 assert panels["success"] and "ev-load-manager" in panels["result"], panels
-                assert panels["result"]["ev-load-manager"]["require_admin"]
+                panel = panels["result"]["ev-load-manager"]
+                assert panel["require_admin"]
+                version = json.loads((ROOT / "custom_components" / "ev_load_manager" / "manifest.json").read_text())["version"]
+                module_url = panel["config"]["_panel_custom"]["module_url"]
+                assert module_url == f"/ev_load_manager_static/panel.js?v={version}", panel
                 denied = await request(ordinary, {"type": "ev_load_manager/dashboard"}, 1)
                 assert not denied["success"], denied
                 denied = await request(ordinary, {"type": "ev_load_manager/history", "entry": entry.entry_id}, 2)
                 assert not denied["success"], denied
                 denied = await request(ordinary, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"limit","target":"l1","value":35},3)
                 assert not denied["success"], denied
-                async with session.get(url + "/ev_load_manager_static/panel.js?v=0.5.1") as resp:
-                    assert resp.status == 200 and "ev-load-manager-panel" in await resp.text()
+                async with session.get(url + module_url) as resp:
+                    source = await resp.text()
+                    assert resp.status == 200 and "ev-load-manager-panel" in source
+                    assert f'const VERSION = "{version}";' in source
                 snap = await request(admin, {"type": "ev_load_manager/dashboard"}, 2)
                 row = snap["result"][0]
                 assert snap["success"] and row["l1_current_a"] == 28 and row["l1_threshold_a"] == 60

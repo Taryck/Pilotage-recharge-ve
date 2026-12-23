@@ -1,5 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
+const VERSION = "0.5.2";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
@@ -21,7 +22,7 @@ const WORDS = {
     configHelp:"Sur la page de l'intégration, choisir l'installation, Configurer pour les phases ou les délais, puis ajouter, modifier ou supprimer les sous-entrées de type Borne.",
     phaseEntity:"Capteur de courant général", chargerConfig:"Entités des bornes",
     control:"Commande", start:"Marche", stop:"Arrêt", notConfigured:"Non configurée", none:"Aucune borne configurée.",
-    empty:"Aucune installation configurée.", disconnected:"Impossible de charger le tableau de bord.",
+    empty:"Aucune installation configurée.", loading:"Chargement du tableau de bord…", disconnected:"Impossible de charger le tableau de bord.",
     savedLimit:"Limite enregistrée. Régulation relancée.", sent:"Commande transmise. Confirmation affichée dans le journal.",
     invalid_value:"Saisir une valeur numérique valide.", invalid_limit:"Limite autorisée : 0,1 à 10 000 A.",
     invalid_setpoint:"Consigne hors limites configurées.", pending:"Une commande est déjà en attente.",
@@ -52,7 +53,7 @@ const WORDS = {
     configHelp:"On the integration page, choose the installation. Use Configure for phases and timings, then add, reconfigure or remove Charger subentries.",
     phaseEntity:"Supply current sensor", chargerConfig:"Charger entities",
     control:"Control", start:"Start", stop:"Stop", notConfigured:"Not configured", none:"No chargers configured.",
-    empty:"No installation configured.", disconnected:"Could not load the dashboard.",
+    empty:"No installation configured.", loading:"Loading dashboard…", disconnected:"Could not load the dashboard.",
     savedLimit:"Limit saved. Regulation requested.", sent:"Command submitted. See the journal for confirmation.",
     invalid_value:"Enter a valid numeric value.", invalid_limit:"Allowed limit: 0.1 to 10,000 A.",
     invalid_setpoint:"Setpoint outside configured limits.", pending:"A command is already pending.",
@@ -262,7 +263,10 @@ class Dashboard extends HTMLElement {
     super(); this.attachShadow({mode:"open"});
     node(this.shadowRoot,"style",STYLE);
     this.main=node(this.shadowRoot,"main"); this.generation=0; this.historyByEntry=new Map();
-    this.minutes=5; this.entries=[]; this.lang="fr"; this.words=WORDS.fr;
+    // Do not write HTMLElement.lang (a reflected attribute) in the constructor.
+    // HA creates this element synchronously with document.createElement().
+    this.minutes=5; this.entries=[]; this.localeKey="fr"; this.words=WORDS.fr;
+    this.awaitingSnapshot=true; this.refreshError=false;
   }
   set hass(v) {
     this._hass=v;
@@ -270,6 +274,12 @@ class Dashboard extends HTMLElement {
   }
   connectedCallback() {
     if(this.timer) return;
+    if(!this.shell){
+      this.localeKey=this.readLocale();
+      this.words=WORDS[this.localeKey];
+      this.buildShell();
+      this.setNotice(this.t("loading"));
+    }
     this.timer=setInterval(()=>this.refresh(),1500); this.refresh();
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(()=>{
@@ -280,10 +290,11 @@ class Dashboard extends HTMLElement {
     }
   }
   disconnectedCallback() {clearInterval(this.timer);this.timer=null;this.resizeObserver?.disconnect();this.resizeObserver=null;}
+  readLocale() {return (this._hass?.language||"fr").toLowerCase().startsWith("fr")?"fr":"en";}
   t(key) {return this.words[key] || key;}
-  fmt(v,digits=1) {return finite(v)?new Intl.NumberFormat(this.lang,{minimumFractionDigits:digits,maximumFractionDigits:digits}).format(v):"—";}
+  fmt(v,digits=1) {return finite(v)?new Intl.NumberFormat(this.localeKey,{minimumFractionDigits:digits,maximumFractionDigits:digits}).format(v):"—";}
   amps(v,digits=1) {return finite(v)?this.fmt(v,digits)+" A":"—";}
-  time(v,seconds=false) {const date=new Date(v);return Number.isFinite(date.getTime())?new Intl.DateTimeFormat(this.lang,{hour:"2-digit",minute:"2-digit",...(seconds?{second:"2-digit"}:{})}).format(date):"—";}
+  time(v,seconds=false) {const date=new Date(v);return Number.isFinite(date.getTime())?new Intl.DateTimeFormat(this.localeKey,{hour:"2-digit",minute:"2-digit",...(seconds?{second:"2-digit"}:{})}).format(date):"—";}
   button(parent, label, action, cls="") {const b=node(parent,"button",label,cls);b.type="button";b.onclick=action;return b;}
   link(parent,label,primary=false) {const a=node(parent,"a",label,"button"+(primary?" primary":""));a.href=CONFIG_URL;return a;}
   setNotice(text,error=false) {this.notice.textContent=text;this.notice.classList.toggle("error",error);}
@@ -335,13 +346,18 @@ class Dashboard extends HTMLElement {
     try {
       const entries=await this._hass.callWS({type:DOMAIN+"/dashboard"});
       if(generation!==this.generation)return;
-      const language=(this._hass.language||"fr").toLowerCase().startsWith("fr")?"fr":"en";
-      if(language!==this.lang||!this.shell){this.lang=language;this.words=WORDS[language];this.buildShell();}
+      const language=this.readLocale();
+      if(language!==this.localeKey||!this.shell){this.localeKey=language;this.words=WORDS[language];this.buildShell();}
       this.entries=entries;
       const ids=new Set(entries.map(e=>e.id));
       for(const id of this.historyByEntry.keys())if(!ids.has(id))this.historyByEntry.delete(id);
       if(!entries.some(e=>e.id===this.selected))this.selected=entries[0]?.id;
       this.syncSelector();
+      if(this.awaitingSnapshot||this.refreshError){
+        this.awaitingSnapshot=false;
+        this.refreshError=false;
+        this.setNotice("");
+      }
       const entry=entries.find(e=>e.id===this.selected);
       if(!entry){this.body.replaceChildren();this.view=null;node(this.body,"p",this.t("empty"),"empty");return;}
       const previous=this.historyByEntry.get(entry.id);
@@ -361,7 +377,8 @@ class Dashboard extends HTMLElement {
       }
     }catch(error){
       if(!this.shell)this.buildShell();
-      this.setNotice(error.message||this.t("disconnected"),true);
+      this.refreshError=true;
+      this.setNotice(error?.message||this.t("disconnected"),true);
     }finally{
       this.fetching=false;
       if(generation!==this.generation&&!this.applying)this.refresh();
@@ -371,7 +388,7 @@ class Dashboard extends HTMLElement {
     this.main.replaceChildren();this.view=null;this.shell=true;
     const header=node(this.main,"header");
     const title=node(header,"div");node(title,"h1",this.t("title"));
-    const sub=node(title,"div","","subheading");this.installationName=node(sub,"span");this.installationType=node(sub,"span","","pill");
+    const sub=node(title,"div","","subheading");node(sub,"small","v"+VERSION,"version");this.installationName=node(sub,"span");this.installationType=node(sub,"span","","pill");
     const actions=node(header,"div","","actions");
     this.installPicker=node(actions,"select");this.installPicker.setAttribute("aria-label",this.t("installation"));
     this.installPicker.onchange=()=>{
@@ -384,6 +401,8 @@ class Dashboard extends HTMLElement {
       this.settingsButton.setAttribute("aria-expanded",String(!this.view.settings.hidden));
     });
     this.settingsButton.setAttribute("aria-expanded","false");
+    this.settingsButton.disabled=true;
+    this.installPicker.hidden=true;
     this.notice=node(this.main,"div","","notice");this.notice.setAttribute("role","status");
     this.body=node(this.main,"div");
   }

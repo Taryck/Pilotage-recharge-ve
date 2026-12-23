@@ -37,7 +37,7 @@ async def register(hass, entry):
                 hass.data[KEY + "_registered"] = True
             await panel_custom.async_register_panel(
                 hass, frontend_url_path=PATH, webcomponent_name=PATH + "-panel",
-                module_url="/" + DOMAIN + "_static/panel.js?v=0.5.1",
+                module_url="/" + DOMAIN + "_static/panel.js?v=0.5.2",
                 sidebar_title="Pilotage VE", sidebar_icon="mdi:ev-station",
                 require_admin=True, embed_iframe=False,
             )
