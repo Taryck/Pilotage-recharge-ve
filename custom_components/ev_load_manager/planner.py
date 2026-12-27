@@ -47,7 +47,7 @@ def excesses(totals: Mapping[str, float | None],
              limits: Mapping[str, float]) -> dict[str, float | None]:
     """Per-phase excess; None means that phase cannot be assessed."""
     return {
-        phase: (None if totals.get(phase) is None else
+        phase: (None if totals.get(phase) is None or limits.get(phase) is None else
                 max(0.0, float(totals[phase]) - float(limits[phase])))
         for phase in PHASES
     }

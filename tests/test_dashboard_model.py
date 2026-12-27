@@ -175,3 +175,32 @@ def test_operational_journal_retains_events_after_many_virtual_steps():
         assert [x["event"] for x in snap["operational_events"]] == ["overload", "command"]
         await asyncio.gather(*tasks)
     asyncio.run(run())
+
+
+def test_common_limit_entity_is_authoritative_and_fixed_can_be_restored():
+    async def run():
+        c, hass, entry, _, store, _, _ = runtime()
+        c._request_evaluation = lambda: None
+        await model.apply_manual(hass, entry, "limit", "all", 60, read_current)
+        assert c.manual_limits == {f"max_{p}": 60 for p in ("l1", "l2", "l3")}
+        entry.options["limit_entity"] = "sensor.shared_limit"
+        hass.states.set("sensor.shared_limit", 42)
+        assert c._state()[1] == dict.fromkeys(("l1", "l2", "l3"), 42)
+        snap = model.capture(hass, entry, read_current)
+        assert snap["limit_entity"] == "sensor.shared_limit"
+        assert [snap[p + "_threshold_a"] for p in ("l1", "l2", "l3")] == [42]*3
+        with pytest.raises(model.CommandError) as err:
+            await model.apply_manual(hass, entry, "limit", "all", 70, read_current)
+        assert err.value.code == "entity_limit"
+        for invalid in ("unknown", "unavailable", "nan", "-1", "0"):
+            hass.states.set("sensor.shared_limit", invalid)
+            assert all(x is None for x in c._state()[1].values())
+            assert model.capture(hass, entry, read_current)["l1_excess_a"] is None
+            await c._run_once()
+            assert not c.pending
+        hass.states.set("sensor.shared_limit", 57.5)
+        assert c._state()[1]["l3"] == 57.5
+        entry.options["limit_entity"] = None
+        assert c._state()[1] == dict.fromkeys(("l1", "l2", "l3"), 60)
+        await c.async_stop()
+    asyncio.run(run())

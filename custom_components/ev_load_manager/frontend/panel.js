@@ -1,6 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
-const VERSION = "0.5.2";
+const VERSION = "0.5.3";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
@@ -8,7 +8,7 @@ const WORDS = {
     title:"Pilotage recharge VE", installation:"Installation", simulated:"Simulation", physical:"Installation réelle",
     settings:"Paramétrage", close:"Fermer", overall:"État de l'installation",
     normal:"Normal", overload:"Dépassement", unavailable:"Indisponible", phase:"Phase",
-    threshold:"Limite", margin:"Marge", excess:"Dépassement", apply:"Appliquer", current:"Courant total",
+    limitTitle:"Limite de courant commune", limitNote:"Une entité peut imposer une limite par phase ; en mode fixe, appliquez une valeur commune ou ajustez chaque phase.", fixedLimit:"Valeurs fixes (A)", limitSource:"Source de la limite", saveLimitSource:"Enregistrer la source de limite", commonLimit:"Valeur fixe commune (A)", entity_limit:"Limite imposée par une entité.", invalid_limit_entity:"Sélectionnez une entité de limite en ampères.", limit_unavailable:"Limite indisponible : régulation suspendue", limit_available:"Limite de nouveau disponible", threshold:"Limite", margin:"Marge", excess:"Dépassement", apply:"Appliquer", current:"Courant total",
     total:"Total mesuré", other:"Hors bornes", colors:"Couleurs des bornes dans le tableau",
     history:"Évolution des intensités", historyWindow:"Fenêtre historique",
     collecting:"Historique en cours de collecte", historyNote:"Mesures toutes les 5 s · depuis le chargement de l'intégration",
@@ -20,7 +20,7 @@ const WORDS = {
     configTitle:"Configuration de l'installation", configNote:"Modifier les entités recharge l'intégration. Utiliser les consignes et les limites du dashboard pour agir sans rechargement.",
     native:"Ouvrir les réglages Home Assistant", add:"Ajouter une borne", edit:"Modifier les bornes",
     configHelp:"Sur la page de l'intégration, choisir l'installation, Configurer pour les phases ou les délais, puis ajouter, modifier ou supprimer les sous-entrées de type Borne.",
-    phaseEntity:"Capteur de courant général", chargerConfig:"Entités des bornes",
+    phaseEntity:"Capteur de courant général", sourcesTitle:"Sources de courant général", sourcesNote:"Sélectionnez les capteurs de courant par phase.", linkedNote:"Parking simulé : utilisez uniquement les trois sorties totales du simulateur lié.", sourceSaved:"Sources enregistrées. Rechargement de l’installation.", saveSources:"Enregistrer les sources", useOutputs:"Utiliser les sorties du simulateur", sourceVersion:"Interface et moteur non synchronisés : redémarrez Home Assistant après mise à jour.", simulator_missing:"Sorties du simulateur lié introuvables.", simulator_sources:"Utilisez les trois sorties du simulateur lié.", invalid_sources:"Sélectionnez trois capteurs de courant valides.", configured:"Source actuelle", chargerConfig:"Entités des bornes",
     control:"Commande", start:"Marche", stop:"Arrêt", notConfigured:"Non configurée", none:"Aucune borne configurée.",
     empty:"Aucune installation configurée.", loading:"Chargement du tableau de bord…", disconnected:"Impossible de charger le tableau de bord.",
     savedLimit:"Limite enregistrée. Régulation relancée.", sent:"Commande transmise. Confirmation affichée dans le journal.",
@@ -39,7 +39,7 @@ const WORDS = {
     title:"EV charging manager", installation:"Installation", simulated:"Simulation", physical:"Physical installation",
     settings:"Settings", close:"Close", overall:"Installation status",
     normal:"Normal", overload:"Overload", unavailable:"Unavailable", phase:"Phase",
-    threshold:"Limit", margin:"Headroom", excess:"Excess", apply:"Apply", current:"Total current",
+    limitTitle:"Common current limit", limitNote:"An entity can define the current limit per phase; in fixed mode apply a common value or adjust each phase.", fixedLimit:"Fixed values (A)", limitSource:"Limit source", saveLimitSource:"Save limit source", commonLimit:"Common fixed value (A)", entity_limit:"Limit defined by an entity.", invalid_limit_entity:"Select a current-limit entity.", limit_unavailable:"Limit unavailable: regulation paused", limit_available:"Limit available again", threshold:"Limit", margin:"Headroom", excess:"Excess", apply:"Apply", current:"Total current",
     total:"Measured total", other:"Non-charger load", colors:"Charger colors in the table",
     history:"Current over time", historyWindow:"History window",
     collecting:"Collecting history", historyNote:"Samples every 5 s · since integration load",
@@ -51,7 +51,7 @@ const WORDS = {
     configTitle:"Installation configuration", configNote:"Changing entity mappings reloads the integration. Use dashboard setpoints and limits for changes without reloading.",
     native:"Open Home Assistant settings", add:"Add a charger", edit:"Manage chargers",
     configHelp:"On the integration page, choose the installation. Use Configure for phases and timings, then add, reconfigure or remove Charger subentries.",
-    phaseEntity:"Supply current sensor", chargerConfig:"Charger entities",
+    phaseEntity:"Supply current sensor", sourcesTitle:"Supply current sources", sourcesNote:"Select the current sensor for each phase.", linkedNote:"Simulated parking: only use the three total outputs of the linked simulator.", sourceSaved:"Sources saved. Reloading installation.", saveSources:"Save sources", useOutputs:"Use simulator outputs", sourceVersion:"Frontend and backend do not match: restart Home Assistant after updating.", simulator_missing:"Linked simulator outputs not found.", simulator_sources:"Use the three linked simulator outputs.", invalid_sources:"Select valid current sensors for each phase.", configured:"Current source", chargerConfig:"Charger entities",
     control:"Control", start:"Start", stop:"Stop", notConfigured:"Not configured", none:"No chargers configured.",
     empty:"No installation configured.", loading:"Loading dashboard…", disconnected:"Could not load the dashboard.",
     savedLimit:"Limit saved. Regulation requested.", sent:"Command submitted. See the journal for confirmation.",
@@ -178,6 +178,12 @@ tr:last-child td {border-bottom:none}
 details {margin-top:6px;color:var(--muted);font-size:12px}
 summary {cursor:pointer;font-weight:600}
 .empty {color:var(--muted);font-size:13px;padding:18px 0}
+.sources-card {margin-bottom:16px}
+.sources-card .card-body {display:grid;gap:10px}
+.source-input {display:grid;gap:6px;min-width:0}
+.source-input select {width:100%;min-width:0;max-width:100%}
+.source-input small {overflow-wrap:anywhere}
+.source-warning {color:var(--warning)}
 .settings {margin-bottom:16px}
 .settings .card-body {display:grid;gap:12px}
 .settings-phases {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
@@ -319,7 +325,7 @@ class Dashboard extends HTMLElement {
     this.syncEditor(editor);
   }
   syncEditor(editor) {
-    const unavailable=!finite(editor.current);
+    const unavailable=!finite(editor.current)&&!editor.allowEmpty;
     editor.input.disabled=editor.locked||unavailable||this.applying;
     if(!editor.dirty)editor.input.value=finite(editor.current)?editor.current:"";
     editor.button.disabled=editor.input.disabled||!editor.dirty||!editor.input.checkValidity()||
@@ -418,6 +424,29 @@ class Dashboard extends HTMLElement {
   }
   buildView(entry) {
     this.body.replaceChildren();this.editors=new Set();
+    const sourceCard=node(this.body,"section","","card sources-card");
+    const sourceHead=node(sourceCard,"div","","card-head");
+    node(sourceHead,"h2",this.t("sourcesTitle"));
+    const sourceBody=node(sourceCard,"div","","card-body");
+    const sourceNote=node(sourceBody,"p","","muted");
+    const sourceWarning=node(sourceBody,"p","","source-warning");
+    const sourceGrid=node(sourceBody,"div","","settings-phases");
+    const sourceFields={};
+    for(const p of PHASES) {
+      const field=node(sourceGrid,"div","","mapping source-input");
+      const label=node(field,"label",this.t("phaseEntity")+" "+p.toUpperCase());
+      const select=node(label,"select");select.setAttribute("aria-label",this.t("phaseEntity")+" "+p.toUpperCase());
+      const configured=node(field,"small");
+      select.onchange=()=>{this.view.sourceDirty=true;this.renderSourceConfig(this.view.entry);};
+      sourceFields[p]={select,configured};
+    }
+    const sourceActions=node(sourceBody,"div","","actions");
+    const useOutputs=this.button(sourceActions,this.t("useOutputs"),()=>{
+      const v=this.view;
+      for(const p of PHASES)v.sourceFields[p].select.value=v.entry.simulator_outputs?.[p]||"";
+      v.sourceDirty=true;this.renderSourceConfig(v.entry);
+    });
+    const saveSources=this.button(sourceActions,this.t("saveSources"),()=>this.applySources(),"primary");
     const settings=node(this.body,"section","","card settings");settings.hidden=true;
     this.settingsButton.setAttribute("aria-expanded","false");
     const sh=node(settings,"div","","card-head");
@@ -431,6 +460,20 @@ class Dashboard extends HTMLElement {
     const mapping=node(sb,"div","","settings-phases");
     const configHead=node(sb,"div","","heading");node(configHead,"h3",this.t("chargerConfig"));this.link(configHead,this.t("edit"));
     const configRows=node(sb,"div","","config-table");
+    const limitCard=node(this.body,"section","","card sources-card");
+    node(node(limitCard,"div","","card-head"),"h2",this.t("limitTitle"));
+    const limitBody=node(limitCard,"div","","card-body");
+    node(limitBody,"p",this.t("limitNote"),"muted");
+    const limitControls=node(limitBody,"div","","settings-phases");
+    const limitField=node(limitControls,"div","","mapping source-input");
+    const limitLabel=node(limitField,"label",this.t("limitSource"));
+    const limitSelect=node(limitLabel,"select");limitSelect.setAttribute("aria-label",this.t("limitSource"));
+    const limitState=node(limitField,"small");
+    limitSelect.onchange=()=>{this.view.limitDirty=true;this.renderLimitConfig(this.view.entry);};
+    const limitSave=this.button(limitField,this.t("saveLimitSource"),()=>this.applyLimitSource(),"primary");
+    const commonField=node(limitControls,"div","","mapping");
+    node(commonField,"label",this.t("commonLimit"));
+    const commonEditor=this.makeEditor(commonField,"limit","all",.1,10000,this.t("commonLimit"));commonEditor.allowEmpty=true;
     const metrics=node(this.body,"div","","metrics"), phaseCards={};
     for(const p of PHASES){
       const metric=node(metrics,"section","","card metric");
@@ -478,6 +521,8 @@ class Dashboard extends HTMLElement {
     node(filter,"span",this.t("details"));detailed.onchange=()=>this.renderAudit(this.view.entry,true);
     const auditList=node(audit,"div","","audit-list");
     this.view={id:entry.id,entry,settings,mapping,configRows,phaseCards,graphViews,body,empty,stationCount,
+      sourceNote,sourceWarning,sourceFields,useOutputs,saveSources,sourceDirty:false,
+      limitSelect,limitState,limitSave,limitDirty:false,commonEditor,
       rows:new Map(),eventCount,detailed,auditList};
   }
   render(entry) {
@@ -497,9 +542,9 @@ class Dashboard extends HTMLElement {
       card.limit.textContent="/ "+this.amps(limit);
       card.bar.style.width=(available?Math.max(0,Math.min(100,total/limit*100)):0)+"%";
       card.margin.textContent=available?this.t(over?"excess":"margin")+" : "+this.amps(Math.abs(limit-total)):"—";
-      this.setEditor(card.editor,limit);
+      this.setEditor(card.editor,limit,!!entry.limit_entity);
     }
-    this.renderRows(entry);this.renderConfig(entry);this.renderAudit(entry);this.renderCharts(entry);
+    this.renderRows(entry);this.renderSourceConfig(entry);this.renderLimitConfig(entry);this.renderConfig(entry);this.renderAudit(entry);this.renderCharts(entry);
   }
   createRow(c) {
     const row=node(this.view.body,"tr");
@@ -534,6 +579,92 @@ class Dashboard extends HTMLElement {
     v.empty.hidden=entry.rows.length>0;
     v.stationCount.textContent=entry.rows.length+" · "+entry.rows.filter(c=>c.modified).length+" "+this.t("modified").toLowerCase();
   }
+  renderSourceConfig(entry) {
+    const v=this.view;
+    const ready=entry.backend_version===VERSION && Array.isArray(entry.source_candidates);
+    const expected=entry.simulator_outputs;
+    const validLink=!entry.simulated || (expected && PHASES.every(p=>expected[p]));
+    v.sourceNote.textContent=this.t(entry.simulated?"linkedNote":"sourcesNote");
+    v.sourceWarning.textContent=!ready?this.t("sourceVersion"):!validLink?this.t("simulator_missing"):"";
+    v.useOutputs.hidden=!entry.simulated;
+    v.useOutputs.disabled=!ready||!validLink||!!this.applying;
+    const signature=JSON.stringify([entry.phase_entities,expected,entry.source_candidates,entry.backend_version]);
+    if(v.sourceSignature!==signature&&!v.sourceDirty) {
+      v.sourceSignature=signature;
+      for(const p of PHASES) {
+        const f=v.sourceFields[p], actual=entry.phase_entities?.[p]||"";
+        f.select.replaceChildren();
+        const none=node(f.select,"option",this.t("notConfigured"));none.value="";
+        const candidates=entry.simulated?[expected?.[p],actual]:[...(entry.source_candidates||[]),actual];
+        for(const id of [...new Set(candidates.filter(Boolean))].sort()) {const opt=node(f.select,"option",id);opt.value=id;}
+        f.select.value=actual;
+      }
+    }
+    for(const p of PHASES) {
+      const field=v.sourceFields[p];
+      field.select.disabled=!ready||!validLink||!!this.applying;
+      field.configured.textContent=this.t("configured")+": "+(entry.phase_entities?.[p]||this.t("notConfigured"));
+    }
+    const valid=PHASES.every(p=>v.sourceFields[p].select.value&&(!entry.simulated||v.sourceFields[p].select.value===expected?.[p]));
+    v.saveSources.disabled=!ready||!validLink||!v.sourceDirty||!valid||!!this.applying;
+  }
+  async applySources() {
+    const v=this.view;
+    if(this.applying||v.saveSources.disabled)return;
+    const sources=Object.fromEntries(PHASES.map(p=>[p,v.sourceFields[p].select.value]));
+    this.applying=true;this.installPicker.disabled=true;this.generation++;this.setNotice("");
+    this.renderSourceConfig(v.entry);
+    for(const ed of this.editors)this.syncEditor(ed);
+    try {
+      await this._hass.callWS({type:DOMAIN+"/configure_sources",entry:v.id,sources});
+      v.sourceDirty=false;v.sourceSignature=null;this.setNotice(this.t("sourceSaved"));
+    } catch(error) {
+      this.setNotice(this.words[error.code]||error.message||this.t("invalid"),true);
+    } finally {
+      this.applying=false;this.installPicker.disabled=false;
+      this.renderSourceConfig(v.entry);
+      this.refresh();for(const ed of this.editors)this.syncEditor(ed);
+    }
+  }
+  renderLimitConfig(entry) {
+    const v=this.view;
+    const ready=entry.backend_version===VERSION&&Array.isArray(entry.limit_candidates);
+    const signature=JSON.stringify([entry.limit_entity,entry.limit_candidates]);
+    if(v.limitSignature!==signature&&!v.limitDirty){
+      v.limitSignature=signature;
+      v.limitSelect.replaceChildren();
+      const none=node(v.limitSelect,"option",this.t("fixedLimit"));none.value="";
+      for(const id of [...new Set([...(entry.limit_candidates||[]),entry.limit_entity].filter(Boolean))].sort()){
+        const opt=node(v.limitSelect,"option",id);opt.value=id;
+      }
+      v.limitSelect.value=entry.limit_entity||"";
+    }
+    v.limitSelect.disabled=!ready||this.applying;
+    v.limitSave.disabled=!ready||this.applying||!v.limitDirty||v.limitSelect.value===(entry.limit_entity||"");
+    v.limitState.textContent=entry.limit_entity
+      ? (PHASES.every(p=>finite(entry[p+"_threshold_a"]))?this.t("entity_limit"):this.t("limit_unavailable"))
+      : this.t("fixedLimit");
+    const limits=PHASES.map(p=>entry[p+"_threshold_a"]);
+    const common=limits.every(x=>finite(x)&&x===limits[0])?limits[0]:null;
+    this.setEditor(v.commonEditor,common,!ready||!!entry.limit_entity);
+  }
+  async applyLimitSource() {
+    const v=this.view;
+    if(this.applying||v.limitSave.disabled)return;
+    const entity=v.limitSelect.value||null;
+    this.applying=true;this.installPicker.disabled=true;this.generation++;this.setNotice("");
+    this.renderLimitConfig(v.entry);
+    for(const ed of this.editors)this.syncEditor(ed);
+    try {
+      await this._hass.callWS({type:DOMAIN+"/configure_limit_source",entry:v.id,entity});
+      v.limitDirty=false;v.limitSignature=null;this.setNotice(this.t("sourceSaved"));
+    } catch(error) {
+      this.setNotice(this.words[error.code]||error.message||this.t("invalid"),true);
+    } finally {
+      this.applying=false;this.installPicker.disabled=false;
+      this.renderLimitConfig(v.entry);this.refresh();for(const ed of this.editors)this.syncEditor(ed);
+    }
+  }
   renderConfig(entry) {
     const v=this.view;
     const signature=JSON.stringify([entry.phase_entities,PHASES.map(p=>entry[p+"_threshold_a"]),
@@ -542,7 +673,7 @@ class Dashboard extends HTMLElement {
     for(const p of PHASES){
       const m=node(v.mapping,"div","","mapping");
       node(m,"strong",p.toUpperCase()+" · "+this.amps(entry[p+"_threshold_a"]));
-      node(m,"small",this.t("phaseEntity"));node(m,"code",entry.phase_entities[p]||this.t("notConfigured"),"mapping-value");
+      node(m,"small",this.t("phaseEntity"));node(m,"code",entry.phase_entities?.[p]||this.t("notConfigured"),"mapping-value");
     }
     const table=node(v.configRows,"table"), head=node(node(table,"thead"),"tr");
     for(const label of [this.t("charger"),"L1","L2","L3",this.t("setpoint"),this.t("control"),this.t("bounds")])node(head,"th",label);
@@ -636,7 +767,8 @@ class Dashboard extends HTMLElement {
     const action=this.actionName(event.action),t=this.target(event.target);
     if(k==="overload")return {key:"overloadEvent",color:"bad",body:PHASES.filter(p=>event.excess?.[p]>0).map(p=>p.toUpperCase()+" : "+this.amps(event.total?.[p])+" / "+this.amps(event.limits?.[p])+" (+"+this.amps(event.excess[p])+")")};
     if(k==="overload_cleared")return {key:k,color:"good",body:[perPhase(event.totals)]};
-    if(k==="manual_limit")return {key:k,color:"info",body:[String(event.phase||"").toUpperCase()+" : "+transition(event.previous,event.target)]};
+    if(k==="manual_limit")return {key:k,color:"info",body:[String(event.phase||"").toUpperCase()+" : "+(event.phase==="all"?this.target(event.target):transition(event.previous,event.target))]};
+    if(k==="limit_unavailable"||k==="limit_available")return {key:k,color:k==="limit_unavailable"?"warn":"good",body:[event.entity||""]};
     if(k==="manual_setpoint")return {key:k,color:"info",body:[name+" · "+transition(event.previous,event.target)]};
     if(k==="command")return {key:"commandEvent",color:event.action==="stop"||event.action==="reduce"?"warn":"info",body:[name+" · "+action+" → "+t]};
     if(k==="acknowledged")return {key:k,color:"good",body:[name+" · "+action+" · "+t]};

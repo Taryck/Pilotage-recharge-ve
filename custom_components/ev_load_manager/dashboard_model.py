@@ -8,9 +8,10 @@ from math import isfinite
 from time import monotonic
 from uuid import uuid4
 
+from .limits import resolve_limits
 from .const import (
     CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX, CONF_MIN,
-    CONF_SETPOINT, CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX, PHASES,
+    CONF_SETPOINT, CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX, CONF_LIMIT_ENTITY, PHASES,
     SUBENTRY_TYPE_CHARGER,
 )
 
@@ -41,11 +42,11 @@ def saved_manual_limits(saved, revision):
     return {key: float(value) for key, value in limits.items()}
 
 
-def effective_limits(entry):
+def effective_limits(entry, read_current):
     """Match the controller's option precedence even when values were overridden."""
     controller = entry.runtime_data.controller
     data = {**entry.data, **entry.options, **controller.manual_limits}
-    return {p: _finite(data.get(CONF_THRESHOLD_PREFIX + p)) for p in PHASES}
+    return resolve_limits(data, read_current)
 
 
 def capture(hass, entry, read_current, *, include_audit=True):
@@ -55,7 +56,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
     config = {**entry.data, **entry.options}
     phase_entities = {p: config.get(CONF_CURRENT_PREFIX + p) for p in PHASES}
     currents = {p: read_current(hass, phase_entities[p]) for p in PHASES}
-    limits = effective_limits(entry)
+    limits = effective_limits(entry, lambda entity: read_current(hass, entity))
     rows = []
     for sub in entry.subentries.values():
         if sub.subentry_type != SUBENTRY_TYPE_CHARGER:
@@ -92,6 +93,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
         "id": entry.entry_id, "name": entry.title,
         "simulated": bool(entry.data.get("simulator_entry_id")),
         "phase_entities": phase_entities,
+        "limit_entity": config.get(CONF_LIMIT_ENTITY),
         "rows": rows,
         **{p + "_current_a": currents[p] for p in PHASES},
         **{p + "_threshold_a": limits[p] for p in PHASES},
@@ -159,21 +161,24 @@ async def apply_manual(hass, entry, kind, target, value, read_current):
         if controller._stopping:
             raise CommandError("unavailable", "Installation is reloading")
         if kind == "limit":
-            if target not in PHASES or not 0.1 <= value <= 10000:
+            if target not in (*PHASES, "all") or not 0.1 <= value <= 10000:
                 raise CommandError("invalid_limit", "Invalid phase limit")
-            key = CONF_THRESHOLD_PREFIX + target
-            old = controller._options()[key]
-            if float(old) == value:
+            config = controller._options()
+            if config.get(CONF_LIMIT_ENTITY):
+                raise CommandError("entity_limit", "The limit is defined by a Home Assistant entity")
+            keys = [CONF_THRESHOLD_PREFIX + p for p in (PHASES if target == "all" else (target,))]
+            old_values = {key: config[key] for key in keys}
+            if all(float(old) == value for old in old_values.values()):
                 return
             previous = dict(controller.manual_limits)
-            controller.manual_limits[key] = value
+            controller.manual_limits.update(dict.fromkeys(keys, value))
             try:
                 await controller._persist()
             except Exception:
                 controller.manual_limits.clear()
                 controller.manual_limits.update(previous)
                 raise
-            controller._record("manual_limit", phase=target, previous=old, target=value)
+            controller._record("manual_limit", phase=target, previous=old_values if target == "all" else next(iter(old_values.values())), target=value)
         elif kind == "setpoint":
             sub = entry.subentries.get(target)
             if sub is None or sub.subentry_type != SUBENTRY_TYPE_CHARGER:

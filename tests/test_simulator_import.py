@@ -63,6 +63,7 @@ def import_function():
         "SUBENTRY_TYPE_CHARGER": "charger",
         "DOMAIN": "ev_load_manager",
         "ConfigSubentry": FakeSubentry,
+        "ConfigEntryState": SimpleNamespace(LOADED="loaded"),
         "MappingProxyType": MappingProxyType,
         "_validate_charger": lambda hass, data: None,
     }
@@ -104,14 +105,24 @@ class FakeFlow:
             config_entries=SimpleNamespace(
                 async_entries=lambda domain: self.entries,
                 async_update_entry=self.update_entry,
+                async_update_subentry=self.update_subentry,
+                async_add_subentry=self.add_subentry,
             )
         )
 
     async def async_set_unique_id(self, unique_id):
         self.unique_id = unique_id
 
-    def update_entry(self, entry, *, data, subentries, options=None):
-        self.updates.append((entry, data, subentries))
+    def update_entry(self, entry, *, data, options=None):
+        entry.data = data
+        entry.options = options
+        self.updates.append(entry)
+
+    def update_subentry(self, entry, old, *, data, title):
+        old.data, old.title = data, title
+
+    def add_subentry(self, entry, sub):
+        entry.subentries[sub.subentry_id] = sub
 
     def async_create_entry(self, **kwargs):
         return {"type": "create_entry", **kwargs}
@@ -149,14 +160,19 @@ def test_repeat_sync_updates_existing_and_preserves_unrelated_subentries():
     )
     old = SimpleNamespace(
         unique_id="simulator_parking-123",
-        data={"simulator_entry_id": "parking-123"},
+        data={"simulator_entry_id": "parking-123", "max_l1": 60},
+        options={"current_l1": "sensor.outdated", "max_l2": 75},
+        state="not_loaded",
         subentries={"existing_1": existing_sub, "unrelated": unrelated},
     )
     flow = FakeFlow([old])
     result = asyncio.run(import_function()(flow, payload(3)))
     assert result == {"type": "abort", "reason": "already_configured"}
     assert len(flow.updates) == 1
-    _, updated_data, updated_subentries = flow.updates[0]
+    updated_data, updated_subentries = old.data, old.subentries
+    assert old.options["current_l1"] == "sensor.total_l1"
+    assert old.options["max_l2"] == 75
+    assert updated_data["max_l1"] == 60
     assert len(updated_subentries) == 4  # existing + 2 new + unrelated
     assert updated_subentries["existing_1"].unique_id == existing_sub.unique_id
     assert updated_subentries["unrelated"] is unrelated

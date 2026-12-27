@@ -10,7 +10,8 @@ from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_time_interval
 import voluptuous as vol
 
-from .const import DOMAIN
+from .const import DOMAIN, PHASES, VERSION, CONF_LIMIT_ENTITY
+from .phase_config import current_candidates, simulator_outputs, source_options, limit_candidates, validate_limit_entity
 from .dashboard_model import (
     CommandError, DashboardHistory, SAMPLE_SECONDS, apply_manual, capture,
 )
@@ -34,10 +35,12 @@ async def register(hass, entry):
                 websocket_api.async_register_command(hass, snapshot)
                 websocket_api.async_register_command(hass, history)
                 websocket_api.async_register_command(hass, manual)
+                websocket_api.async_register_command(hass, configure_sources)
+                websocket_api.async_register_command(hass, configure_limit_source)
                 hass.data[KEY + "_registered"] = True
             await panel_custom.async_register_panel(
                 hass, frontend_url_path=PATH, webcomponent_name=PATH + "-panel",
-                module_url="/" + DOMAIN + "_static/panel.js?v=0.5.2",
+                module_url="/" + DOMAIN + "_static/panel.js?v=" + VERSION,
                 sidebar_title="Pilotage VE", sidebar_icon="mdi:ev-station",
                 require_admin=True, embed_iframe=False,
             )
@@ -80,6 +83,9 @@ async def snapshot(hass, connection, msg):
     result = []
     for entry in hass.data.get(KEY, {}).values():
         data = capture(hass, entry, current_in_amp)
+        data.update(backend_version=VERSION, source_candidates=current_candidates(hass),
+                    limit_candidates=limit_candidates(hass),
+                    simulator_outputs=simulator_outputs(hass, entry.data.get("simulator_entry_id")))
         item = hass.data.get(HISTORY_KEY, {}).get(entry.entry_id)
         if item:
             data.update(history_stream=item[0].stream, history_seq=item[0].sequence)
@@ -126,4 +132,46 @@ async def manual(hass, connection, msg):
         _LOGGER.exception("Dashboard manual command failed for %s", entry.title)
         connection.send_error(msg["id"], "invalid", str(exc))
         return
+    connection.send_result(msg["id"])
+
+@websocket_api.websocket_command({
+    vol.Required("type"): DOMAIN + "/configure_sources",
+    vol.Required("entry"): str,
+    vol.Required("sources"): vol.Schema({vol.Required(p): str for p in PHASES}),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def configure_sources(hass, connection, msg):
+    entry = hass.data.get(KEY, {}).get(msg["entry"])
+    if entry is None:
+        connection.send_error(msg["id"], "not_found", "Installation unavailable")
+        return
+    try:
+        options = source_options(hass, entry, msg["sources"])
+    except ValueError as exc:
+        connection.send_error(msg["id"], str(exc), str(exc))
+        return
+    # Keep manual limits, timeouts, charger subentries and simulation ownership.
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): DOMAIN + "/configure_limit_source",
+    vol.Required("entry"): str,
+    vol.Required("entity"): vol.Any(None, str),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def configure_limit_source(hass, connection, msg):
+    entry = hass.data.get(KEY, {}).get(msg["entry"])
+    if entry is None:
+        connection.send_error(msg["id"], "not_found", "Installation unavailable")
+        return
+    previous = {**entry.data, **entry.options}.get(CONF_LIMIT_ENTITY)
+    entity = msg["entity"] or None
+    if not validate_limit_entity(hass, entity, previous):
+        connection.send_error(msg["id"], "invalid_limit_entity", "Select an external current-limit entity")
+        return
+    hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_LIMIT_ENTITY: entity})
     connection.send_result(msg["id"])

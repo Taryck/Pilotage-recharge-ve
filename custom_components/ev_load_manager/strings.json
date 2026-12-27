@@ -13,13 +13,21 @@
           "max_l3": "Maximum L3 (A)",
           "ack_timeout": "Maximum time without physical current progress (seconds)",
           "control_interval": "Control interval (seconds)",
-          "settle_delay": "Post-acknowledgement settling delay (seconds)"
+          "settle_delay": "Post-acknowledgement settling delay (seconds)",
+          "limit_entity": "Common limit entity (optional)"
+        },
+        "data_description": {
+          "limit_entity": "Current limit per phase (A, mA or kA). When selected overrides all three fixed limits. Leave empty to use fixed values."
         }
       }
     },
     "abort": {
       "invalid_import": "Invalid or incomplete simulator import.",
-      "already_configured": "Simulated installation updated."
+      "already_configured": "Simulated installation updated.",
+      "sync_failed": "Could not reload the simulated load manager."
+    },
+    "error": {
+      "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit."
     }
   },
   "options": {
@@ -35,9 +43,19 @@
           "max_l3": "Maximum L3 (A)",
           "ack_timeout": "Maximum time without physical current progress (seconds)",
           "control_interval": "Control interval (seconds)",
-          "settle_delay": "Post-acknowledgement settling delay (seconds)"
+          "settle_delay": "Post-acknowledgement settling delay (seconds)",
+          "limit_entity": "Common limit entity (optional)"
+        },
+        "data_description": {
+          "limit_entity": "Current limit per phase (A, mA or kA). When selected overrides all three fixed limits. Leave empty to use fixed values."
         }
       }
+    },
+    "error": {
+      "simulator_missing": "The linked simulator outputs are not registered. Reload the simulator first.",
+      "simulator_sources": "Use the three total current outputs of the linked simulator.",
+      "invalid_sources": "Select valid current sensors for all three phases.",
+      "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit."
     }
   },
   "config_subentries": {

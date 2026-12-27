@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.2 : correction du panneau latéral vide, historique par phase, journal et paramétrage.**
+**Version 0.5.3 : configuration directe des trois courants d’installation et raccordement fiable au simulateur.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,52 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Version 0.5.3 — Sources de courant
+
+Le bloc **Sources de courant** du panneau Pilotage VE permet de sélectionner
+et enregistrer les trois capteurs du courant total de l'installation, sans
+recréer ses bornes. Le formulaire natif reste disponible via la roue dentée
+du hub (et non celle d'une borne), dans Appareils et services.
+
+Pour une installation liée à un parking simulé, cliquer sur **Utiliser les
+sorties du simulateur**, puis enregistrer. Les trois entités totales sont
+résolues dans le registre d'entités HA, même en cas de renommage. Une
+configuration liée refuse d'autres capteurs en entrée : les capteurs
+LiXee sont à sélectionner dans Simulation VE, pas dans Pilotage VE.
+La mise à jour des sources conserve les bornes, seuils et délais ; elle
+recharge l'intégration. Les installations physiques restent indépendantes.
+
+Après mise à jour HACS, redémarrer Home Assistant puis actualiser le navigateur
+(Ctrl+F5) afin de charger le moteur et le panneau de la même version.
+
+### Réglage centralisé de la limite de courant
+
+Le bloc permanent **Limite de courant commune** est l'unique point de
+paramétrage des seuils pour une installation liée au simulateur :
+
+- **Valeurs fixes (A)** : saisir une valeur commune (ex. 60 A), puis Appliquer
+  pour modifier simultanément L1/L2/L3. Les cartes des phases permettent
+  toujours de différencier ces valeurs lorsqu'une installation le nécessite.
+- **Entité** : choisir un capteur de courant ou un helper numérique
+  (`sensor`, `number`, `input_number`) et enregistrer. La valeur (A,
+  mA ou kA) devient la limite de chacune des trois phases, pas la somme
+  des trois. Les valeurs fixes ne sont pas écrasées, mais leur modification
+  est verrouillée tant que la source est active. Chaque changement d'état
+  déclenche une nouvelle évaluation de l'automate.
+- En cas de valeur indisponible, non numérique ou hors plage 0,1–10 000 A,
+  les seuils sont inconnus et l'automate ne lance pas de nouvelle décision
+  de correction/restauration ; aucun retour silencieux aux seuils fixes.
+  Le journal signale l'indisponibilité et le retour. Les commandes déjà
+  engagées et leurs acquittements sont traités normalement.
+- Le retour à **Valeurs fixes (A)** réactive les dernières valeurs fixes
+  enregistrées. Les réglages natifs permettent aussi de choisir l'entité.
+
+Le capteur d'état de l'installation publie ses limites effectives par phase.
+Le simulateur lié lit ces valeurs pour son disjoncteur virtuel ; il ne possède
+plus de réglage indépendant. La modification d'une valeur fixe ou de l'état
+de l'entité est prise en compte sans rechargement ; changer l'entité source
+recharge l'intégration.
 
 ## Correction 0.5.2
 
@@ -29,7 +75,7 @@ Le panneau **Pilotage VE** dans la barre latérale est réservé aux administrat
 - **Historique des intensités** : trois graphiques temporels avec une couleur propre à chaque borne, empilement de leurs courants mesurés, autres consommations en gris, courbe du courant total mesuré et limite en rouge. Le survol affiche les mesures ; les plages 5, 15 et 30 minutes sont disponibles. Une mesure indisponible est représentée comme telle, jamais comme une consommation nulle.
 - **Bornes pilotées** : tableau avec état, consigne initiale mémorisée, consigne actuelle et mesures L1/L2/L3 en ampères. Les consignes modifiées sont mises en évidence. Les champs et boutons permettent de modifier une consigne ou une limite sans recharger l'intégration. Une commande en attente doit être confirmée ou traitée avant d'en envoyer une nouvelle à cette borne. L'automate reste actif : il peut corriger une consigne manuelle lorsque nécessaire.
 - **Journal des décisions** : colonne de droite sur grand écran (sous le tableau sur mobile), événements opérationnels récents, commandes, confirmations, erreurs et corrections. Le détail des calculs de l'automate est disponible séparément pour ne pas masquer les événements importants.
-- **Paramétrage** : le bouton ouvre un récapitulatif des capteurs de courant total de l'installation et des entités de chaque borne. Les boutons de configuration ouvrent la page native de l'intégration dans Home Assistant, où modifier les capteurs de phase, ajouter, reconfigurer ou supprimer une sous-entrée de borne. Les changements structurels rechargent l'intégration.
+- **Paramétrage** : le bloc Sources de courant permet de modifier directement les trois entrées du gestionnaire. Le bouton Paramétrage ouvre aussi un récapitulatif des entités de chaque borne. Les boutons de configuration ouvrent la page native de l'intégration dans Home Assistant, où modifier les capteurs de phase, ajouter, reconfigurer ou supprimer une sous-entrée de borne. Les changements structurels rechargent l'intégration.
 - **Langue** : interface entièrement en français ou en anglais selon la langue Home Assistant, sans libellé bilingue.
 
 Les courants sont échantillonnés toutes les 5 secondes par le serveur, même lorsque le tableau de bord est fermé. Cet historique de 30 minutes et le journal opérationnel récent (200 événements maximum par installation) sont en mémoire : ils repartent à zéro au chargement ou rechargement. Le tableau ne reconstitue pas l'historique antérieur depuis le Recorder. Le Journal de bord Home Assistant conserve sa propre durée de rétention.
@@ -41,6 +87,7 @@ Les limites modifiées depuis le tableau de bord sont enregistrées dans le stoc
 | Champ | Utilité |
 |---|---|
 | **Courant total L1, L2, L3** | Trois capteurs HA du courant total *réellement mesuré* sur chaque phase. Ils doivent inclure les bornes. Pour le parking simulé : trois capteurs virtuels du simulateur. |
+| **Entité de limite commune (facultative)** | Source dynamique de la limite par phase ; prioritaire sur les valeurs fixes. |
 | **Seuil maximal L1, L2, L3 (A)** | Courant autorisé par phase ; un dépassement est calculé indépendamment sur chaque phase : `max(0, courant_mesuré - seuil)`. |
 | **Délai de confirmation de réduction (s)** | Délai maximal **sans progrès mesuré** pour une réduction. Défaut **6 s**, plage 1–120 s. La consigne HA ET la réduction physique totale doivent être confirmées, mais le délai est prolongé tant que le courant descend d'au moins 0,5 A entre observations. Une baisse de 8 A peut donc prendre plus de 6 s sans déclencher d'arrêt injustifié. Pendant ce temps, les autres bornes sont pilotées normalement. |
 | **Intervalle de contrôle (s)** | Vérification périodique même sans nouveau changement d'état. Défaut **1 s**, plage 0,2–30 s. |
@@ -121,6 +168,12 @@ Un capteur d'installation expose les courants, seuils et dépassements. Chaque b
 2. Dans les options du simulateur, choisir **Synchroniser avec Pilotage recharge VE**.
 3. Vérifier les trois capteurs de courant virtuels, les seuils et les bornes à ajouter.
 4. Confirmer pour créer ou actualiser **uniquement l'installation de test**.
+5. Ouvrir Pilotage VE → Sources de courant. Vérifier les trois sorties totales
+   du parking et utiliser **Utiliser les sorties du simulateur** si besoin.
+
+Chaîne de mesure : LiXee L1/L2/L3 → simulateur (courant réel + bornes
+virtuelles) → trois capteurs de courant total → gestionnaire. Les commandes
+du gestionnaire ciblent les bornes virtuelles importées.
 
 Les IDs des capteurs proviennent du registre HA (renommages acceptés) et les sous-entrées gardent un identifiant stable. Une deuxième synchronisation ne duplique pas les bornes. Les options ajustées manuellement dans le pilotage, notamment les délais et les seuils, **sont conservées** lors d'une resynchronisation : elles restent prioritaires sur les valeurs importées. Les bornes retirées du simulateur ne sont pas automatiquement supprimées.
 
@@ -148,7 +201,7 @@ Lancer `python -m pip install pytest && python -m pytest -q tests`. Le dépôt c
 
 Pour reproduire le test navigateur : `npm install --no-save playwright@1.56.1 && npx playwright install --with-deps chromium && node tests/test_dashboard_frontend.cjs`.
 
-Le test d’intégration `tests/ha_smoke.py` démarre une instance locale isolée de Home Assistant Core 2025.12.5 avec des entités virtuelles. Il vérifie la création native d’une installation et d’une borne, les droits administrateur, le chargement du module JavaScript, l’historique WebSocket, les commandes manuelles, la réduction automatique en cas de surcharge et son acquittement dans le journal, puis le rechargement et le déchargement.
+Le test d’intégration `tests/ha_smoke.py` démarre une instance locale isolée de Home Assistant Core 2025.12.5 avec des entités virtuelles. Il vérifie la création native d’une installation et d’une borne, les droits administrateur, le chargement du module JavaScript, l’historique WebSocket, les commandes manuelles, la réduction automatique en cas de surcharge et son acquittement dans le journal, puis le rechargement et le déchargement. Il vérifie aussi la modification des trois sources par WebSocket, le rejet des capteurs incompatibles et la conservation des seuils et des sous-entrées. Les tests couvrent les limites fixes communes, le choix de la source dynamique, ses unités, les valeurs indisponibles et la réactivation des valeurs fixes.
 
 Pour le reproduire dans un environnement Python 3.13 séparé : `python -m pip install homeassistant==2025.12.5 home-assistant-frontend==20251203.3 && python tests/ha_smoke.py`.
 

@@ -41,7 +41,7 @@ const { chromium } = require("playwright");
       return panel.timer===null && panel.resizeObserver===null;
     }));
     assert.deepEqual(errors,[]);
-    await page.evaluate(()=>{
+    await page.evaluate(version=>{
       const now=Date.now();
       const charger=(i)=>({
         id:"charger_"+i,name:"Parking simulé – Borne "+String(i+1).padStart(2,"0"),
@@ -57,7 +57,9 @@ const { chromium } = require("playwright");
       });
       const entry={
         id:"simulation",name:"Recharge VE · Test Parking simulé",simulated:true,
-        phase_entities:{l1:"sensor.ev_sim_total_l1",l2:"sensor.ev_sim_total_l2",l3:"sensor.ev_sim_total_l3"},
+        backend_version:version,limit_entity:null,limit_candidates:["sensor.shared_limit"],source_candidates:["sensor.lixee_irms1","sensor.ev_sim_total_l1","sensor.ev_sim_total_l2","sensor.ev_sim_total_l3","sensor.house_l1","sensor.house_l2","sensor.house_l3"],
+        simulator_outputs:{l1:"sensor.ev_sim_total_l1",l2:"sensor.ev_sim_total_l2",l3:"sensor.ev_sim_total_l3"},
+        phase_entities:{l1:"sensor.lixee_irms1",l2:"sensor.ev_sim_total_l2",l3:"sensor.ev_sim_total_l3"},
         l1_current_a:70,l2_current_a:51,l3_current_a:48,
         l1_threshold_a:60,l2_threshold_a:60,l3_threshold_a:60,
         rows:Array.from({length:20},(_,i)=>charger(i)),history_stream:"stream1",history_seq:60,
@@ -89,8 +91,10 @@ const { chromium } = require("playwright");
           const reset=msg.stream!==e.history_stream||msg.after===undefined;
           return structuredClone({stream:e.history_stream,seq:e.history_seq,reset,window_minutes:30,sample_seconds:5,points:reset?all:all.filter(p=>p.seq>msg.after)});
         }
+        if(msg.type.endsWith("/configure_limit_source")){e.limit_entity=msg.entity;if(msg.entity)for(const p of ["l1","l2","l3"])e[p+"_threshold_a"]=49;return {};}
+        if(msg.type.endsWith("/configure_sources")){e.phase_entities=msg.sources;return {};}
         if(msg.type.endsWith("/manual")){
-          if(msg.kind==="limit"){e[msg.target+"_threshold_a"]=msg.value;return {};}
+          if(msg.kind==="limit"){for(const p of msg.target==="all"?["l1","l2","l3"]:[msg.target])e[p+"_threshold_a"]=msg.value;return {};}
           if(msg.value===7)throw {code:"invalid_setpoint",message:"rejected"};
           const c=e.rows.find(c=>c.id===msg.target);
           c.setpoint=msg.value;c.pending={action:"reduce",target:msg.value};return {};
@@ -99,7 +103,7 @@ const { chromium } = require("playwright");
       // Match HA's native create → assign props → append sequence.
       Object.assign(panel,{hass:window.api,panel:{config:{}},narrow:false,route:{path:"/ev-load-manager",prefix:""}});
       document.querySelector("article.shell").appendChild(panel);
-    });
+    },version);
     await page.getByText("Pilotage recharge VE",{exact:true}).waitFor();
     await page.waitForFunction(()=>document.querySelector("ev-load-manager-panel").shadowRoot.querySelectorAll("svg path.total").length>=3);
     assert.equal(await page.locator("svg.graph-svg").count(),3);
@@ -116,8 +120,15 @@ const { chromium } = require("playwright");
     await page.getByLabel("Calculs détaillés").check();
     await page.getByText("Étape virtuelle",{exact:true}).waitFor();
     await page.getByLabel("Calculs détaillés").uncheck();
+    const source=page.getByRole("combobox",{name:"Capteur de courant général L1",exact:true});
+    assert.equal(await source.inputValue(),"sensor.lixee_irms1");
+    assert.ok(await page.getByRole("button",{name:"Enregistrer les sources",exact:true}).isDisabled());
+    await page.getByRole("button",{name:"Utiliser les sorties du simulateur",exact:true}).click();
+    assert.equal(await source.inputValue(),"sensor.ev_sim_total_l1");
+    await page.getByRole("button",{name:"Enregistrer les sources",exact:true}).click();
+    await page.waitForFunction(()=>window.entries[0].phase_entities.l1==="sensor.ev_sim_total_l1");
     await page.getByRole("button",{name:"Paramétrage"}).click();
-    assert.ok(await page.getByText("sensor.ev_sim_total_l1",{exact:true}).isVisible());
+    assert.ok(await page.locator(".settings .mapping").getByText("sensor.ev_sim_total_l1",{exact:true}).isVisible());
     assert.ok(await page.getByText("number.borne_2",{exact:true}).isVisible());
     assert.equal(await page.getByRole("link",{name:"Ajouter une borne"}).getAttribute("href"),"/config/integrations/integration/ev_load_manager");
     await page.getByRole("button",{name:"Fermer",exact:true}).click();
@@ -134,7 +145,19 @@ const { chromium } = require("playwright");
     await page.locator(".metric").first().getByRole("button",{name:"Appliquer"}).click();
     await page.waitForFunction(()=>window.entries[0].l1_threshold_a===58);
     await page.getByText("Limite enregistrée. Régulation relancée.",{exact:true}).waitFor();
-    const tableRow=page.locator("tr").filter({hasText:"Parking simulé – Borne 03"}).last();
+    const common=page.getByRole("spinbutton",{name:"Valeur fixe commune (A)",exact:true});
+    await common.fill("56");
+    await common.press("Enter");
+    await page.waitForFunction(()=>["l1","l2","l3"].every(p=>window.entries[0][p+"_threshold_a"]===56));
+    const limitSource=page.getByRole("combobox",{name:"Source de la limite",exact:true});
+    await limitSource.selectOption("sensor.shared_limit");
+    await page.getByRole("button",{name:"Enregistrer la source de limite",exact:true}).click();
+    await page.getByText("Limite imposée par une entité.",{exact:true}).waitFor();
+    assert.ok(await limit.isDisabled()&&await common.isDisabled());
+    await limitSource.selectOption("");
+    await page.getByRole("button",{name:"Enregistrer la source de limite",exact:true}).click();
+    await page.waitForFunction(()=>window.entries[0].limit_entity===null);
+        const tableRow=page.locator("tr").filter({hasText:"Parking simulé – Borne 03"}).last();
     const consigne=tableRow.getByRole("spinbutton");
     await consigne.fill("7");await tableRow.getByRole("button",{name:"Appliquer"}).click();
     await page.getByText("Consigne hors limites configurées.",{exact:true}).waitFor();

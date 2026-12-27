@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 from types import MappingProxyType
 from uuid import uuid4
-from homeassistant.config_entries import ConfigSubentry
+from homeassistant.config_entries import ConfigEntryState, ConfigSubentry
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -12,10 +12,12 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
+from .phase_config import simulator_outputs, validate_sources, validate_limit_entity
+
 from .const import (
     CONF_CHARGER_NAME, CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX,
     CONF_MIN, CONF_SETPOINT, CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX,
-    DOMAIN, PHASES, SUBENTRY_TYPE_CHARGER, CONF_LIMIT_REVISION,
+    DOMAIN, PHASES, SUBENTRY_TYPE_CHARGER, CONF_LIMIT_REVISION, CONF_LIMIT_ENTITY,
     CONF_ACK_TIMEOUT, CONF_CONTROL_INTERVAL, CONF_SETTLE_DELAY,
     DEFAULT_ACK_TIMEOUT, DEFAULT_CONTROL_INTERVAL,
     DEFAULT_SETTLE_DELAY,
@@ -42,6 +44,12 @@ def _threshold_selector():
     return selector.NumberSelector(
         selector.NumberSelectorConfig(min=0.1, max=10000, step=0.1, mode="box", unit_of_measurement="A")
     )
+
+
+def _limit_entity_field(defaults):
+    selected = defaults.get(CONF_LIMIT_ENTITY)
+    return {vol.Optional(CONF_LIMIT_ENTITY, description={"suggested_value": selected} if selected else {}):
+            selector.EntitySelector(selector.EntitySelectorConfig(domain=["sensor", "number", "input_number"]))}
 
 
 def _default_tuning() -> dict:
@@ -112,16 +120,19 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        errors = {}
         if user_input is not None:
-            # Normal manual configuration has no fixed unique ID: multiple sites
-            # are supported. Simulation imports have their own stable identity.
-            return self.async_create_entry(title="Gestion de recharge VE", data=user_input)
+            if validate_limit_entity(self.hass, user_input.get(CONF_LIMIT_ENTITY)):
+                # Normal manual configuration has no fixed unique ID.
+                return self.async_create_entry(title="Gestion de recharge VE", data=user_input)
+            errors[CONF_LIMIT_ENTITY] = "invalid_limit_entity"
         schema = {}
         for phase in PHASES:
             schema[vol.Required(f"{CONF_CURRENT_PREFIX}{phase}")] = _current_selector()
             schema[vol.Required(f"{CONF_THRESHOLD_PREFIX}{phase}", default=30.0)] = _threshold_selector()
+        schema.update(_limit_entity_field(user_input or {}))
         schema.update(_tuning_fields({}))
-        return self.async_show_form(step_id="user", data_schema=vol.Schema(schema))
+        return self.async_show_form(step_id="user", data_schema=vol.Schema(schema), errors=errors)
 
     async def async_step_import(self, user_input: dict[str, Any]) -> FlowResult:
         """Explicitly provision or update a simulator-owned installation.
@@ -201,27 +212,37 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Protection against any accidental match with a manual entry.
         if existing_entry.data.get("simulator_entry_id") != simulator_id:
             return self.async_abort(reason="invalid_import")
-        existing = {
-            sub.unique_id: sub for sub in existing_entry.subentries.values()
-            if sub.subentry_type == SUBENTRY_TYPE_CHARGER
-        }
-        updated = dict(existing_entry.subentries)
-        for key, data in incoming:
-            old = existing.get(key)
-            subentry = ConfigSubentry(
-                data=MappingProxyType(data),
-                subentry_type=SUBENTRY_TYPE_CHARGER,
-                title=data[CONF_CHARGER_NAME],
-                unique_id=key,
-                **({"subentry_id": old.subentry_id} if old else {}),
+        # Reimport through the public HA subentry APIs. Preserve existing
+        # site configuration (including effective overrides); refresh only
+        # simulator source mappings and imported charger wiring.
+        entries = self.hass.config_entries
+        was_loaded = existing_entry.state == ConfigEntryState.LOADED
+        if was_loaded and not await entries.async_unload(existing_entry.entry_id):
+            return self.async_abort(reason="sync_failed")
+        try:
+            existing = {
+                sub.unique_id: sub for sub in existing_entry.subentries.values()
+                if sub.subentry_type == SUBENTRY_TYPE_CHARGER
+            }
+            source_mapping = {CONF_CURRENT_PREFIX + p: config[CONF_CURRENT_PREFIX + p] for p in PHASES}
+            # The options override data: refresh both, without resetting limits.
+            entries.async_update_entry(
+                existing_entry, data={**config, **existing_entry.data, **source_mapping},
+                options={**existing_entry.options, **source_mapping},
             )
-            updated[subentry.subentry_id] = subentry
-        # Keep previous subentries not in this simulation batch; no automatic
-        # deletion of charger configuration is performed.
-        self.hass.config_entries.async_update_entry(
-            existing_entry, data=config, subentries=updated,
-        )
-        return self.async_abort(reason="already_configured")
+            for key, data in incoming:
+                old = existing.get(key)
+                if old is not None:
+                    entries.async_update_subentry(existing_entry, old, data=data,
+                                                  title=data[CONF_CHARGER_NAME])
+                else:
+                    entries.async_add_subentry(existing_entry, ConfigSubentry(
+                        data=MappingProxyType(data), subentry_type=SUBENTRY_TYPE_CHARGER,
+                        title=data[CONF_CHARGER_NAME], unique_id=key,
+                    ))
+        finally:
+            reloaded = not was_loaded or await entries.async_setup(existing_entry.entry_id)
+        return self.async_abort(reason="already_configured" if reloaded else "sync_failed")
 
     @staticmethod
     @callback
@@ -238,25 +259,37 @@ class EvLoadManagerOptionsFlow(config_entries.OptionsFlow):
     """Edit installation phase entities and thresholds."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        errors = {}
         if user_input is not None:
-            # Saving native options explicitly supersedes dashboard overrides,
-            # even if the user re-enters the original configured limit.
-            return self.async_create_entry(
-                title="", data={**user_input, CONF_LIMIT_REVISION: uuid4().hex}
-            )
+            sources = {p: user_input[CONF_CURRENT_PREFIX + p] for p in PHASES}
+            error = validate_sources(self.hass, self.config_entry, sources)
+            previous = {**self.config_entry.data, **self.config_entry.options}.get(CONF_LIMIT_ENTITY)
+            if error is None and not validate_limit_entity(self.hass, user_input.get(CONF_LIMIT_ENTITY), previous):
+                error = "invalid_limit_entity"
+            if error is None:
+                # Native options explicitly supersede dashboard limit overrides.
+                return self.async_create_entry(
+                    title="", data={**self.config_entry.options, **user_input, CONF_LIMIT_ENTITY: user_input.get(CONF_LIMIT_ENTITY), CONF_LIMIT_REVISION: uuid4().hex}
+                )
+            errors["base"] = error
         d = {**self.config_entry.data, **self.config_entry.options}
         runtime = getattr(self.config_entry, "runtime_data", None)
         controller = getattr(runtime, "controller", None)
         if controller is not None:
             d.update(controller.manual_limits)
+        d.update(user_input or {})
+        expected = simulator_outputs(self.hass, self.config_entry.data.get("simulator_entry_id"))
+        if expected is not None:
+            d.update({CONF_CURRENT_PREFIX + p: entity for p, entity in expected.items() if entity})
         schema = {}
         for phase in PHASES:
             key = f"{CONF_CURRENT_PREFIX}{phase}"
             schema[vol.Required(key, default=d.get(key, vol.UNDEFINED))] = _current_selector()
             key = f"{CONF_THRESHOLD_PREFIX}{phase}"
             schema[vol.Required(key, default=d.get(key, 30.0))] = _threshold_selector()
+        schema.update(_limit_entity_field(d))
         schema.update(_tuning_fields(d))
-        return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(schema), errors=errors)
 
 
 class ChargerSubentryFlow(config_entries.ConfigSubentryFlow):
