@@ -17,14 +17,25 @@ def simulator_outputs(hass, simulator_id):
     }
 
 
-def current_candidates(hass):
+def _current_ids(hass, domains, excluded_platforms):
     registry = er.async_get(hass)
-    return sorted(
-        state.entity_id for state in hass.states.async_all("sensor")
-        if (state.attributes.get("device_class") == "current"
-            or str(state.attributes.get("unit_of_measurement", "")).lower() in ("a", "ma", "ka"))
-        and (not (entity := registry.async_get(state.entity_id)) or entity.platform != DOMAIN)
-    )
+    result = []
+    for state in hass.states.async_all():
+        if state.domain not in domains:
+            continue
+        entity = registry.async_get(state.entity_id)
+        if entity is not None and entity.platform in excluded_platforms:
+            continue
+        unit = state.attributes.get("unit_of_measurement")
+        if unit is None and entity is not None:
+            unit = entity.unit_of_measurement
+        if unit in ("A", "mA", "kA"):
+            result.append(state.entity_id)
+    return sorted(result)
+
+
+def current_candidates(hass):
+    return _current_ids(hass, ("sensor",), (DOMAIN,))
 
 
 def validate_sources(hass, entry, sources):
@@ -55,17 +66,8 @@ def source_options(hass, entry, sources):
 
 
 def limit_candidates(hass):
-    """Offer external current-valued entities and numeric helpers in amperes."""
-    registry = er.async_get(hass)
-    return sorted(
-        state.entity_id for state in hass.states.async_all()
-        if state.domain in ("sensor", "number", "input_number")
-        and (state.attributes.get("unit_of_measurement") in ("A", "mA", "kA")
-             or (state.domain in ("number", "input_number")
-                 and not state.attributes.get("unit_of_measurement")))
-        and (not (entity := registry.async_get(state.entity_id))
-             or entity.platform not in (DOMAIN, SIMULATOR_DOMAIN))
-    )
+    """Only numeric entities explicitly measured in A, mA or kA."""
+    return _current_ids(hass, ("sensor", "number", "input_number"), (DOMAIN, SIMULATOR_DOMAIN))
 
 
 def validate_limit_entity(hass, entity, previous=None):

@@ -10,6 +10,7 @@ API. No external Home Assistant instance or physical device is contacted.
 """
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -48,6 +49,8 @@ http:
   server_host: 127.0.0.1
   server_port: {port}
 frontend:
+lovelace:
+recorder:
 input_number:
   virtual_setpoint:
     min: 6
@@ -60,6 +63,14 @@ input_select:
     options: ['Charging', 'Stopped']
     initial: 'Stopped'
 """, encoding="utf-8")
+    if os.environ.get("TEST_NATIVE_HA_BROWSER"):
+        # Use the real frontend without running its first-launch wizard.
+        storage = directory / ".storage"
+        storage.mkdir(exist_ok=True)
+        (storage / "onboarding").write_text(json.dumps({
+            "version":4,"minor_version":1,"key":"onboarding",
+            "data":{"done":["user","core_config","integration","analytics"]},
+        }), encoding="utf-8")
     return port
 
 
@@ -109,6 +120,24 @@ async def run(directory, port):
         assert result["type"] == "create_entry", result
         entry = result["result"]
         assert entry.state == ConfigEntryState.LOADED, entry.state
+        if os.environ.get("TEST_NATIVE_HA_BROWSER"):
+            for i in range(500):
+                hass.states.async_set(f"sensor.native_current_{i}", i, {"unit_of_measurement":"A", "device_class":"current", "friendly_name":f"Native garage {i}"})
+            hass.states.async_set("sensor.native_wrong_unit", 3, {"unit_of_measurement":"W","friendly_name":"Native wrong unit"})
+            url_native = f"http://127.0.0.1:{port}"
+            browser_user = await hass.auth.async_create_user("Native browser test", group_ids=[GROUP_ID_ADMIN])
+            token = await hass.auth.async_create_refresh_token(browser_user, client_id=url_native+"/")
+            tokens = {"hassUrl":url_native,"clientId":url_native+"/","access_token":hass.auth.async_create_access_token(token),"refresh_token":token.token,"expires_in":1800}
+            process = await asyncio.create_subprocess_exec("node", str(ROOT / "tests" / "test_native_controls.cjs"), env={**os.environ,"HA_NATIVE_MODE":"manager","HA_NATIVE_URL":url_native,"HA_NATIVE_TOKENS":json.dumps(tokens)})
+            try:
+                assert await asyncio.wait_for(process.wait(), 120) == 0, "Native HA browser test failed"
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+            for i in range(500):
+                hass.states.async_remove(f"sensor.native_current_{i}")
+            hass.states.async_remove("sensor.native_wrong_unit")
         # The real native add-charger subentry form.
         charger = {"name": "Borne virtuelle", "current_l1": "sensor.virtual_charger_l1",
                    "setpoint": "input_number.virtual_setpoint", "control_entity": "input_select.virtual_control",
@@ -194,44 +223,65 @@ async def run(directory, port):
                 hass.states.async_set("sensor.virtual_total_l1_alt", 44,
                                       {"unit_of_measurement": "A", "device_class": "current"})
                 hass.states.async_set("sensor.not_a_current", 10, {"unit_of_measurement": "W"})
+                hass.states.async_set("sensor.bad_current", 10, {"device_class":"current", "unit_of_measurement":"W"})
+                hass.states.async_set("input_number.unitless", 10)
+                hass.states.async_set("input_number.current_limit_test", 60, {"unit_of_measurement":"A"})
+                choices = (await request(admin, {"type":"ev_load_manager/dashboard"}, 10))["result"][0]
+                unrelated = {"sensor.not_a_current", "sensor.bad_current", "input_number.unitless"}
+                assert unrelated.isdisjoint(choices["source_candidates"])
+                assert unrelated.isdisjoint(choices["limit_candidates"])
+                assert "input_number.current_limit_test" in choices["limit_candidates"]
+                assert "sensor.virtual_total_l1_alt" in choices["source_candidates"]
                 sources = {p: f"sensor.virtual_total_{p}" for p in PHASES}
                 sources["l1"] = "sensor.virtual_total_l1_alt"
                 msg = {"type": "ev_load_manager/configure_sources", "entry": entry.entry_id, "sources": sources}
                 denied = await request(ordinary, msg, 4)
                 assert not denied["success"], denied
-                invalid = await request(admin, {**msg, "sources": {**sources, "l1": "sensor.not_a_current"}}, 10)
+                invalid = await request(admin, {**msg, "sources": {**sources, "l1": "sensor.not_a_current"}}, 11)
                 assert not invalid["success"], invalid
                 previous_runtime = entry.runtime_data
-                applied = await request(admin, msg, 11)
+                applied = await request(admin, msg, 12)
                 assert applied["success"], applied
                 await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime
                                and entry.runtime_data.controller._options()["current_l1"] == sources["l1"])
-                snap = await request(admin, {"type": "ev_load_manager/dashboard"}, 12)
+                snap = await request(admin, {"type": "ev_load_manager/dashboard"}, 13)
                 assert snap["result"][0]["phase_entities"] == sources
                 assert snap["result"][0]["l1_current_a"] == 44 and snap["result"][0]["l1_threshold_a"] == 55
                 assert set(entry.subentries) == {sub.subentry_id}
                 # Common fixed value writes all phases; selecting an entity
                 # overrides all three without losing the saved fixed settings.
                 common = {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"limit","target":"all","value":61}
-                assert (await request(admin, common, 13))["success"]
+                assert (await request(admin, common, 14))["success"]
                 hass.states.async_set("sensor.shared_limit", 50000, {"unit_of_measurement":"mA"})
                 select_limit = {"type":"ev_load_manager/configure_limit_source","entry":entry.entry_id,"entity":"sensor.shared_limit"}
                 assert not (await request(ordinary, select_limit, 5))["success"]
-                assert not (await request(admin, {**select_limit, "entity":"sensor.not_a_current"},14))["success"]
+                assert not (await request(admin, {**select_limit, "entity":"sensor.not_a_current"}, 15))["success"]
                 previous_runtime = entry.runtime_data
-                assert (await request(admin, select_limit,15))["success"]
+                assert (await request(admin, select_limit, 16))["success"]
                 await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime)
-                snap = await request(admin, {"type":"ev_load_manager/dashboard"},16)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"}, 17)
                 assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [50]*3
-                assert not (await request(admin, common,17))["success"]
+                assert not (await request(admin, common, 18))["success"]
                 hass.states.async_set("sensor.shared_limit", "unavailable", {"unit_of_measurement":"mA"})
-                snap = await request(admin, {"type":"ev_load_manager/dashboard"},18)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"}, 19)
                 assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [None]*3
                 previous_runtime = entry.runtime_data
-                assert (await request(admin, {**select_limit,"entity":None},19))["success"]
+                assert (await request(admin, {**select_limit,"entity":None}, 20))["success"]
                 await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime)
-                snap = await request(admin, {"type":"ev_load_manager/dashboard"},20)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"}, 21)
                 assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [61]*3
+                # Switching to Number and applying a new value is a single saved action.
+                assert snap["result"][0]["fixed_limits_a"] == {p:61 for p in PHASES}
+                hass.states.async_set("sensor.shared_limit", 50000, {"unit_of_measurement":"mA"})
+                previous_runtime = entry.runtime_data
+                assert (await request(admin, select_limit,22))["success"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime)
+                previous_runtime = entry.runtime_data
+                assert (await request(admin, {**select_limit,"entity":None,"fixed_value_a":58},23))["success"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"},24)
+                assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [58]*3
+                assert snap["result"][0]["fixed_limits_a"] == {p:58 for p in PHASES}
                 print("Home Assistant smoke test passed: real config flow, charger creation, admin rights, static panel, WebSocket history, manual commands, automatic overload correction, audit and options reload.")
             finally:
                 await admin.close()

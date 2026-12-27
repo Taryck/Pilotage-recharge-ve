@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.3 : configuration directe des trois courants d’installation et raccordement fiable au simulateur.**
+**Version 0.5.4 : recherche des entités d’intensité et choix Nombre / Entité pour la limite.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,22 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Version 0.5.4 — Recherche des entités d’intensité
+
+Les sélecteurs des trois phases et de la limite utilisent
+`ha-entity-picker` (contrôle natif Home Assistant) avec une recherche
+par nom convivial ou identifiant (et, si disponibles, appareil et zone).
+Seules les entités d'intensité (A, mA ou kA) sont proposées, y compris dans
+les formulaires natifs. Pour un parking lié, le choix reste limité aux
+sorties correspondantes du simulateur.
+Les contrôles natifs sont chargés à la demande depuis le frontend installé
+(sans CDN). En cas d’échec de chargement, le panneau indique d’utiliser
+Paramétrage. Le workflow teste aussi la recherche avec 500 capteurs dans
+un navigateur connecté à Home Assistant Core.
+
+Le choix Nombre / Entité, la saisie de la valeur et l’unité utilisent également
+les sélecteurs HA natifs (`ha-selector`).
 
 ## Version 0.5.3 — Sources de courant
 
@@ -38,11 +54,12 @@ Après mise à jour HACS, redémarrer Home Assistant puis actualiser le navigate
 Le bloc permanent **Limite de courant commune** est l'unique point de
 paramétrage des seuils pour une installation liée au simulateur :
 
-- **Valeurs fixes (A)** : saisir une valeur commune (ex. 60 A), puis Appliquer
+- **Nombre** : saisir une valeur commune (ex. 60 A) avec l’unité A par défaut,
+  mA ou kA si nécessaire, puis Appliquer
   pour modifier simultanément L1/L2/L3. Les cartes des phases permettent
   toujours de différencier ces valeurs lorsqu'une installation le nécessite.
 - **Entité** : choisir un capteur de courant ou un helper numérique
-  (`sensor`, `number`, `input_number`) et enregistrer. La valeur (A,
+  (`sensor`, `number`, `input_number`) doté d’une unité d’intensité et enregistrer. La valeur (A,
   mA ou kA) devient la limite de chacune des trois phases, pas la somme
   des trois. Les valeurs fixes ne sont pas écrasées, mais leur modification
   est verrouillée tant que la source est active. Chaque changement d'état
@@ -52,8 +69,8 @@ paramétrage des seuils pour une installation liée au simulateur :
   de correction/restauration ; aucun retour silencieux aux seuils fixes.
   Le journal signale l'indisponibilité et le retour. Les commandes déjà
   engagées et leurs acquittements sont traités normalement.
-- Le retour à **Valeurs fixes (A)** réactive les dernières valeurs fixes
-  enregistrées. Les réglages natifs permettent aussi de choisir l'entité.
+- Le retour à **Nombre** réactive les dernières valeurs fixes
+  enregistrées, ou applique la nouvelle valeur saisie. Les réglages natifs permettent aussi de choisir l'entité.
 
 Le capteur d'état de l'installation publie ses limites effectives par phase.
 Le simulateur lié lit ces valeurs pour son disjoncteur virtuel ; il ne possède
