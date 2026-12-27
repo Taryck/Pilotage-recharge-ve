@@ -94,6 +94,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
         "simulated": bool(entry.data.get("simulator_entry_id")),
         "phase_entities": phase_entities,
         "limit_entity": config.get(CONF_LIMIT_ENTITY),
+        "fixed_limits_a": {p: _finite(controller._options().get(CONF_THRESHOLD_PREFIX+p)) for p in PHASES},
         "rows": rows,
         **{p + "_current_a": currents[p] for p in PHASES},
         **{p + "_threshold_a": limits[p] for p in PHASES},

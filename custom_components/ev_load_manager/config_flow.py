@@ -12,7 +12,7 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
-from .phase_config import simulator_outputs, validate_sources, validate_limit_entity
+from .phase_config import simulator_outputs, validate_sources, validate_limit_entity, current_candidates, limit_candidates
 
 from .const import (
     CONF_CHARGER_NAME, CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX,
@@ -24,8 +24,12 @@ from .const import (
 )
 
 
-def _current_selector():
-    return selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+def _current_selector(candidates=None):
+    if candidates is None:
+        # Unchanged charger subentry configuration.
+        return selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+    return selector.EntitySelector(selector.EntitySelectorConfig(
+        domain="sensor", include_entities=candidates, **({} if candidates else {"device_class": "current"})))
 
 
 def _entity_selector():
@@ -46,10 +50,13 @@ def _threshold_selector():
     )
 
 
-def _limit_entity_field(defaults):
+def _limit_entity_field(hass, defaults):
     selected = defaults.get(CONF_LIMIT_ENTITY)
+    candidates = limit_candidates(hass)
     return {vol.Optional(CONF_LIMIT_ENTITY, description={"suggested_value": selected} if selected else {}):
-            selector.EntitySelector(selector.EntitySelectorConfig(domain=["sensor", "number", "input_number"]))}
+            selector.EntitySelector(selector.EntitySelectorConfig(
+                domain=["sensor", "number", "input_number"], include_entities=candidates,
+                **({} if candidates else {"device_class": "current"})))}
 
 
 def _default_tuning() -> dict:
@@ -122,15 +129,19 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         errors = {}
         if user_input is not None:
-            if validate_limit_entity(self.hass, user_input.get(CONF_LIMIT_ENTITY)):
+            candidates = set(current_candidates(self.hass))
+            if any(user_input.get(CONF_CURRENT_PREFIX+p) not in candidates for p in PHASES):
+                errors["base"] = "invalid_sources"
+            elif not validate_limit_entity(self.hass, user_input.get(CONF_LIMIT_ENTITY)):
+                errors[CONF_LIMIT_ENTITY] = "invalid_limit_entity"
+            else:
                 # Normal manual configuration has no fixed unique ID.
                 return self.async_create_entry(title="Gestion de recharge VE", data=user_input)
-            errors[CONF_LIMIT_ENTITY] = "invalid_limit_entity"
         schema = {}
         for phase in PHASES:
-            schema[vol.Required(f"{CONF_CURRENT_PREFIX}{phase}")] = _current_selector()
+            schema[vol.Required(f"{CONF_CURRENT_PREFIX}{phase}")] = _current_selector(current_candidates(self.hass))
             schema[vol.Required(f"{CONF_THRESHOLD_PREFIX}{phase}", default=30.0)] = _threshold_selector()
-        schema.update(_limit_entity_field(user_input or {}))
+        schema.update(_limit_entity_field(self.hass, user_input or {}))
         schema.update(_tuning_fields({}))
         return self.async_show_form(step_id="user", data_schema=vol.Schema(schema), errors=errors)
 
@@ -284,10 +295,10 @@ class EvLoadManagerOptionsFlow(config_entries.OptionsFlow):
         schema = {}
         for phase in PHASES:
             key = f"{CONF_CURRENT_PREFIX}{phase}"
-            schema[vol.Required(key, default=d.get(key, vol.UNDEFINED))] = _current_selector()
+            schema[vol.Required(key, default=d.get(key, vol.UNDEFINED))] = _current_selector([expected[phase]] if expected and expected.get(phase) else current_candidates(self.hass))
             key = f"{CONF_THRESHOLD_PREFIX}{phase}"
             schema[vol.Required(key, default=d.get(key, 30.0))] = _threshold_selector()
-        schema.update(_limit_entity_field(d))
+        schema.update(_limit_entity_field(self.hass, d))
         schema.update(_tuning_fields(d))
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema), errors=errors)
 

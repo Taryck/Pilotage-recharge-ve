@@ -27,7 +27,8 @@
       "sync_failed": "Could not reload the simulated load manager."
     },
     "error": {
-      "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit."
+      "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit.",
+      "invalid_sources": "Select three sensors with a current unit."
     }
   },
   "options": {

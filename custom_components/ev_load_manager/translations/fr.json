@@ -27,7 +27,8 @@
       "sync_failed": "Impossible de recharger le gestionnaire simulé."
     },
     "error": {
-      "invalid_limit_entity": "Choisir une entité de limite externe avec une unité de courant."
+      "invalid_limit_entity": "Choisir une entité de limite externe avec une unité de courant.",
+      "invalid_sources": "Sélectionnez trois capteurs avec une unité d’intensité."
     }
   },
   "options": {

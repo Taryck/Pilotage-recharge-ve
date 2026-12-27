@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 import logging
 
 from homeassistant.components import panel_custom, websocket_api
@@ -10,7 +11,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_time_interval
 import voluptuous as vol
 
-from .const import DOMAIN, PHASES, VERSION, CONF_LIMIT_ENTITY
+from .const import DOMAIN, PHASES, VERSION, CONF_LIMIT_ENTITY, CONF_LIMIT_REVISION, CONF_THRESHOLD_PREFIX
 from .phase_config import current_candidates, simulator_outputs, source_options, limit_candidates, validate_limit_entity
 from .dashboard_model import (
     CommandError, DashboardHistory, SAMPLE_SECONDS, apply_manual, capture,
@@ -160,6 +161,7 @@ async def configure_sources(hass, connection, msg):
     vol.Required("type"): DOMAIN + "/configure_limit_source",
     vol.Required("entry"): str,
     vol.Required("entity"): vol.Any(None, str),
+    vol.Optional("fixed_value_a"): vol.All(vol.Coerce(float), vol.Range(min=.1, max=10000)),
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -173,5 +175,14 @@ async def configure_limit_source(hass, connection, msg):
     if not validate_limit_entity(hass, entity, previous):
         connection.send_error(msg["id"], "invalid_limit_entity", "Select an external current-limit entity")
         return
-    hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_LIMIT_ENTITY: entity})
+    options = {**entry.options, CONF_LIMIT_ENTITY: entity}
+    if "fixed_value_a" in msg:
+        from .limits import valid_limit
+        value = valid_limit(msg["fixed_value_a"])
+        if entity or value is None:
+            connection.send_error(msg["id"], "invalid_limit", "Invalid fixed limit")
+            return
+        options.update({CONF_THRESHOLD_PREFIX+p: value for p in PHASES})
+        options[CONF_LIMIT_REVISION] = uuid4().hex
+    hass.config_entries.async_update_entry(entry, options=options)
     connection.send_result(msg["id"])
