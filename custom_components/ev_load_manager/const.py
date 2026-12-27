@@ -3,6 +3,7 @@ DOMAIN = "ev_load_manager"
 SUBENTRY_TYPE_CHARGER = "charger"
 PHASES = ("l1", "l2", "l3")
 CONF_THRESHOLD_PREFIX = "max_"
+CONF_LIMIT_ENTITY = "limit_entity"
 CONF_CURRENT_PREFIX = "current_"
 CONF_CHARGER_NAME = "name"
 CONF_SETPOINT = "setpoint"
@@ -22,3 +23,5 @@ DEFAULT_SETTLE_DELAY = 1.0
 
 # Revision of native options; invalidates old dashboard limit overrides.
 CONF_LIMIT_REVISION = "manual_limits_revision"
+
+VERSION = "0.5.3"

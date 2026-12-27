@@ -188,6 +188,50 @@ async def run(directory, port):
                 assert snap["result"][0]["l1_threshold_a"] == 55, snap
                 reset = await request(admin, {"type":"ev_load_manager/history","entry":entry.entry_id,"stream":initial["stream"],"after":initial["seq"]},9)
                 assert reset["result"]["reset"], reset
+                assert row["backend_version"] == version
+                assert row["simulator_outputs"] is None
+                assert "sensor.virtual_total_l1" in row["source_candidates"]
+                hass.states.async_set("sensor.virtual_total_l1_alt", 44,
+                                      {"unit_of_measurement": "A", "device_class": "current"})
+                hass.states.async_set("sensor.not_a_current", 10, {"unit_of_measurement": "W"})
+                sources = {p: f"sensor.virtual_total_{p}" for p in PHASES}
+                sources["l1"] = "sensor.virtual_total_l1_alt"
+                msg = {"type": "ev_load_manager/configure_sources", "entry": entry.entry_id, "sources": sources}
+                denied = await request(ordinary, msg, 4)
+                assert not denied["success"], denied
+                invalid = await request(admin, {**msg, "sources": {**sources, "l1": "sensor.not_a_current"}}, 10)
+                assert not invalid["success"], invalid
+                previous_runtime = entry.runtime_data
+                applied = await request(admin, msg, 11)
+                assert applied["success"], applied
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime
+                               and entry.runtime_data.controller._options()["current_l1"] == sources["l1"])
+                snap = await request(admin, {"type": "ev_load_manager/dashboard"}, 12)
+                assert snap["result"][0]["phase_entities"] == sources
+                assert snap["result"][0]["l1_current_a"] == 44 and snap["result"][0]["l1_threshold_a"] == 55
+                assert set(entry.subentries) == {sub.subentry_id}
+                # Common fixed value writes all phases; selecting an entity
+                # overrides all three without losing the saved fixed settings.
+                common = {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"limit","target":"all","value":61}
+                assert (await request(admin, common, 13))["success"]
+                hass.states.async_set("sensor.shared_limit", 50000, {"unit_of_measurement":"mA"})
+                select_limit = {"type":"ev_load_manager/configure_limit_source","entry":entry.entry_id,"entity":"sensor.shared_limit"}
+                assert not (await request(ordinary, select_limit, 5))["success"]
+                assert not (await request(admin, {**select_limit, "entity":"sensor.not_a_current"},14))["success"]
+                previous_runtime = entry.runtime_data
+                assert (await request(admin, select_limit,15))["success"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"},16)
+                assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [50]*3
+                assert not (await request(admin, common,17))["success"]
+                hass.states.async_set("sensor.shared_limit", "unavailable", {"unit_of_measurement":"mA"})
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"},18)
+                assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [None]*3
+                previous_runtime = entry.runtime_data
+                assert (await request(admin, {**select_limit,"entity":None},19))["success"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not previous_runtime)
+                snap = await request(admin, {"type":"ev_load_manager/dashboard"},20)
+                assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [61]*3
                 print("Home Assistant smoke test passed: real config flow, charger creation, admin rights, static panel, WebSocket history, manual commands, automatic overload correction, audit and options reload.")
             finally:
                 await admin.close()

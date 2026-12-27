@@ -52,7 +52,14 @@ def controller_class():
         except (TypeError, ValueError):
             return None
 
+    from types import ModuleType
+    from importlib import import_module
+    pkg = ModuleType("controller_limit_test")
+    pkg.__path__ = [str(ROOT)]
+    sys.modules[pkg.__name__] = pkg
+    resolver = import_module(pkg.__name__ + ".limits")
     names = {
+        "resolve_limits": resolver.resolve_limits, "CONF_LIMIT_ENTITY": "limit_entity",
         "asyncio": asyncio, "dataclass": dataclass, "timedelta": timedelta,
         "deque": deque, "datetime": datetime, "timezone": timezone,
         "isfinite": isfinite, "HomeAssistant": object,

@@ -18,10 +18,11 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 
 from .const import (
     CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX, CONF_MIN, CONF_SETPOINT,
-    CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX, PHASES, SUBENTRY_TYPE_CHARGER,
+    CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX, CONF_LIMIT_ENTITY, PHASES, SUBENTRY_TYPE_CHARGER,
     CONF_ACK_TIMEOUT, CONF_CONTROL_INTERVAL, CONF_SETTLE_DELAY,
     DEFAULT_ACK_TIMEOUT, DEFAULT_CONTROL_INTERVAL, DEFAULT_SETTLE_DELAY,
 )
+from .limits import resolve_limits
 from .planner import Charger, excesses, plan_reductions
 from .sensor import current_in_amp
 
@@ -77,6 +78,7 @@ class LoadController:
         self.dashboard_audit = deque(maxlen=200)
         self.manual_limits = dict(getattr(self.runtime, 'manual_limits', {}))
         self._previous_overload = None
+        self._limit_unavailable = False
 
     def _options(self) -> dict:
         return {**self.entry.data, **self.entry.options, **self.manual_limits}
@@ -91,6 +93,7 @@ class LoadController:
     async def async_start(self) -> None:
         data = self._options()
         entities = [data.get(f"{CONF_CURRENT_PREFIX}{p}") for p in PHASES]
+        entities.append(data.get(CONF_LIMIT_ENTITY))
         for sub in self._subs():
             entities.extend((sub.data.get(CONF_SETPOINT), sub.data.get(CONF_CONTROL)))
             entities.extend(sub.data.get(f"{CONF_CURRENT_PREFIX}{p}") for p in PHASES)
@@ -219,9 +222,7 @@ class LoadController:
             p: current_in_amp(self.hass, data[f"{CONF_CURRENT_PREFIX}{p}"])
             for p in PHASES
         }
-        limits = {p: float(data[f"{CONF_THRESHOLD_PREFIX}{p}"]) for p in PHASES}
-        if not all(isfinite(x) and x > 0 for x in limits.values()):
-            raise ValueError("The current limits must be finite and positive")
+        limits = resolve_limits(data, lambda entity: current_in_amp(self.hass, entity))
         chargers = []
         for sub in self._subs():
             d = sub.data
@@ -473,6 +474,11 @@ class LoadController:
         # charging session before a pending timeout can force an extra stop.
         await self._prune_snapshots(chargers)
         await self._expire_pending(subs, now)
+        limit_missing = any(value is None for value in limits.values())
+        if limit_missing != self._limit_unavailable:
+            self._limit_unavailable = limit_missing
+            self._record("limit_unavailable" if limit_missing else "limit_available",
+                         entity=self._options().get(CONF_LIMIT_ENTITY))
         over = excesses(totals, limits)
         if any(v is None for v in over.values()):
             return

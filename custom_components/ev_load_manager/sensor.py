@@ -8,10 +8,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 
+from .limits import resolve_limits
 from .const import (
     CONF_CHARGER_NAME, CONF_CURRENT_PREFIX, CONF_MAX, CONF_MIN,
     CONF_SETPOINT, CONF_CONTROL, CONF_START, CONF_STOP, PHASES,
-    CONF_THRESHOLD_PREFIX,
+    CONF_THRESHOLD_PREFIX, CONF_LIMIT_ENTITY,
     SUBENTRY_TYPE_CHARGER, DOMAIN,
 )
 
@@ -173,6 +174,7 @@ class InstallationStatus(SensorEntity):
     async def async_added_to_hass(self):
         d = {**self.entry.data, **self.entry.options}
         ids = [d.get(f"{CONF_CURRENT_PREFIX}{p}") for p in PHASES]
+        ids.append(d.get(CONF_LIMIT_ENTITY))
         self.async_on_remove(async_track_state_change_event(
             self.hass, list(filter(None, ids)), self._changed
         ))
@@ -202,15 +204,14 @@ class InstallationStatus(SensorEntity):
         currents = {p: current_in_amp(self.hass, d.get(f"{CONF_CURRENT_PREFIX}{p}"))
                     for p in PHASES}
         controller = getattr(self.entry.runtime_data, "controller", None)
-        if controller:
-            d.update(controller.manual_limits)
-        limits = {p: float(d[f"{CONF_THRESHOLD_PREFIX}{p}"]) for p in PHASES}
+        d.update(controller.manual_limits if controller else self.entry.runtime_data.manual_limits)
+        limits = resolve_limits(d, lambda entity: current_in_amp(self.hass, entity))
         return currents, limits
 
     @property
     def native_value(self):
         currents, limits = self._values()
-        if any(v is None for v in currents.values()):
+        if any(v is None for v in (*currents.values(), *limits.values())):
             return "unavailable"
         return "overload" if any(currents[p] > limits[p] for p in PHASES) else "normal"
 
@@ -220,6 +221,7 @@ class InstallationStatus(SensorEntity):
         controller = getattr(self.entry.runtime_data, "controller", None)
         result = {
             "recent_regulation_events": list(controller.audit)[-20:] if controller else [],
+            "limit_entity": ({**self.entry.data, **self.entry.options}).get(CONF_LIMIT_ENTITY),
             "pending_commands": {
                 sid: {"action": action.action, "target": action.target}
                 for sid, action in controller.pending.items()
@@ -230,6 +232,6 @@ class InstallationStatus(SensorEntity):
             result[f"{p}_threshold_a"] = limits[p]
             result[f"{p}_excess_a"] = (
                 round(max(0.0, currents[p] - limits[p]), 3)
-                if currents[p] is not None else None
+                if currents[p] is not None and limits[p] is not None else None
             )
         return result
