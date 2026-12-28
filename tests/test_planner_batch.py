@@ -107,3 +107,25 @@ def test_no_eligible_does_not_change_inactive_charger():
                           16, 6, 32, active=False)
     plan = planner.plan_reductions(totals(l1=20), limits(l1=15), [off])
     assert not plan.targets
+
+
+def test_reduction_only_counts_current_actually_freed():
+    stations = [charger("taper", 12, current=48)]
+    plan = planner.plan_reductions(totals(l1=28), limits(l1=20), stations, allow_stops=True)
+    # Minimum 6 frees 6 A, so a complete solution requires stopping.
+    assert plan.targets == {} and plan.stops == ("taper",)
+    assert plan.remaining["l1"] == 0
+
+
+def test_residual_not_claimed_solved_when_non_ev_load_exceeds_limit():
+    plan = planner.plan_reductions(totals(l1=30), limits(l1=10),
+                                    [charger("one",6)], allow_stops=True)
+    assert plan.stops == ("one",) and plan.remaining["l1"] == 14
+
+
+def test_soft_margin_does_not_make_unnecessary_stop_at_minimum():
+    plan = planner.plan_reductions(totals(l1=58),limits(l1=55),
+                                    [charger("one",8)],allow_stops=True,
+                                    stop_reserve={"l1":2})
+    assert plan.targets == {"one":6} and not plan.stops
+    assert plan.remaining["l1"] == 1

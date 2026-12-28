@@ -127,6 +127,7 @@ class ReductionPlan:
     targets: Mapping[str, float]
     steps: tuple[tuple[str, str, float, float], ...]
     remaining: Mapping[str, float]
+    stops: tuple[str, ...] = ()
 
 
 def plan_reductions(
@@ -136,6 +137,8 @@ def plan_reductions(
     *,
     reserved: Mapping[str, float] | None = None,
     unavailable_ids: frozenset[str] = frozenset(),
+    allow_stops: bool = False,
+    stop_reserve: Mapping[str, float] | None = None,
 ) -> ReductionPlan:
     """Compute the *whole* shedding plan before sending any HA service call.
 
@@ -144,8 +147,8 @@ def plan_reductions(
     as original when no snapshot exists. Lower one virtual amp, recompute the
     entire ranking and repeat, then return aggregate final setpoints.
 
-    One reduced charging amp is assumed to free one amp on EVERY active phase,
-    including for three-phase chargers; this is a *plan*, not a physical ack.
+    Only current actually capped by the new authorization is counted as a gain.
+    The caller may supply conservative forecast currents during a ramp.
     A caller can pass reductions already dispatched but not yet reflected in
     meter readings in reserved to avoid sending unnecessary extra reductions.
     """
@@ -153,50 +156,84 @@ def plan_reductions(
     if any(v is None for v in over.values()):
         return ReductionPlan({}, (), {p: 0.0 for p in PHASES})
     remaining = {p: float(over[p]) for p in PHASES}
-    reserved = reserved or {}
     projected = {}
+    draws = {}
+    reserved = reserved or {}
     for c in chargers:
-        if c.setpoint is None or not c.active:
+        if c.setpoint is None or not c.active or any(v is None for v in c.currents.values()):
             continue
         already = max(0.0, float(reserved.get(c.identifier, 0.0)))
         projected[c.identifier] = float(c.setpoint) - already
-        for p in c.phases():
-            remaining[p] = max(0.0, remaining[p] - already)
+        draws[c.identifier] = {p: max(0.0, float(c.currents[p])) for p in PHASES}
+        if already:
+            for p in c.phases():
+                before = draws[c.identifier][p]
+                after = min(before, projected[c.identifier])
+                remaining[p] = max(0.0, remaining[p] - (before - after))
+                draws[c.identifier][p] = after
 
     targets: dict[str, float] = {}
     steps: list[tuple[str, str, float, float]] = []
+    stops = []
     while any(v > EPS for v in remaining.values()):
         hot = {p for p, v in remaining.items() if v > EPS}
         eligible = []
         for c in chargers:
-            if c.identifier in unavailable_ids or not c.active or c.setpoint is None:
-                continue
-            if any(v is None for v in c.currents.values()):
+            if c.identifier in unavailable_ids or c.identifier not in projected:
                 continue
             here = projected[c.identifier]
-            if here - c.minimum < 1 - EPS:
+            if here <= c.minimum + EPS:
                 continue
-            relevant = c.phases()
-            if not hot.intersection(relevant):
+            # A lower authorization does not free current that is not drawn.
+            # Skip chargers whose minimum cannot free any on the hot phases.
+            draw = max((draws[c.identifier][p] for p in hot), default=0.0)
+            if draw <= c.minimum + EPS:
                 continue
-            # Measurements can differ from the setpoint by <1 A and include
-            # physical ramping. Calculate projected *measured* draw.
-            draw = max(max(0.0, (c.currents[p] or 0.0)
-                               - (c.setpoint - here))
-                       for p in relevant if p in hot)
-            distance_from_original = max(0.0, (
-                c.original if c.original is not None else c.setpoint
-            ) - here)
-            eligible.append((-draw, distance_from_original, c.identifier, c))
+            distance = max(0.0, (c.original if c.original is not None else c.setpoint) - here)
+            eligible.append((-draw, distance, c.identifier, c))
         if not eligible:
             break
         eligible.sort(key=lambda item: (item[0], item[1], item[2]))
         selected = eligible[0][3]
-        before = projected[selected.identifier]
-        after = round(before - 1.0, 3)
-        projected[selected.identifier] = after
-        targets[selected.identifier] = after
-        for p in selected.phases():
-            remaining[p] = max(0.0, remaining[p] - 1.0)
-        steps.append((selected.identifier, ",".join(sorted(hot)), before, after))
-    return ReductionPlan(targets, tuple(steps), remaining)
+        sid = selected.identifier
+        before = projected[sid]
+        # Skip useless steps above the actual (or forecast) draw; the next
+        # whole-amp target must actually cap at least one hot phase.
+        highest = max(draws[sid][p] for p in hot)
+        after = round(max(selected.minimum, min(before - 1, highest - 1)), 3)
+        # Keep whole-amp service targets whenever the source uses whole amps.
+        if float(before).is_integer() and float(selected.minimum).is_integer():
+            after = max(selected.minimum, float(int(after)))
+        projected[sid] = after
+        targets[sid] = after
+        for p in PHASES:
+            draw = draws[sid][p]
+            new_draw = min(draw, after)
+            remaining[p] = max(0.0, remaining[p] - (draw - new_draw))
+            draws[sid][p] = new_draw
+        steps.append((sid, ",".join(sorted(hot)), before, after))
+
+    # Include necessary stops in the SAME plan, rather than reporting a
+    # residual and waiting for every reduction to time out. Do not stop a
+    # charger already awaiting a command (its effect was projected by caller).
+    if allow_stops:
+        # Optional reserve is a soft operating target, not a reason to stop
+        # an EV when its minimum still fits below the actual hard limit.
+        stop_reserve = stop_reserve or {}
+        while any(v > stop_reserve.get(p, 0) + EPS for p,v in remaining.items()):
+            hot = {p for p, v in remaining.items() if v > stop_reserve.get(p, 0) + EPS}
+            candidates = [
+                (max(draws[c.identifier][p] for p in hot), c.identifier)
+                for c in chargers if c.identifier in draws
+                and c.identifier not in unavailable_ids and c.identifier not in stops
+            ]
+            if not candidates:
+                break
+            draw, sid = sorted(candidates, key=lambda x: (-x[0], x[1]))[0]
+            if draw <= EPS:
+                break
+            stops.append(sid)
+            targets.pop(sid, None)
+            for p in PHASES:
+                remaining[p] = max(0.0, remaining[p] - draws[sid][p])
+    return ReductionPlan(targets, tuple(steps), remaining, tuple(stops))

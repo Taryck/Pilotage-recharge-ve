@@ -75,8 +75,8 @@ const { chromium } = require("playwright");
         recent_regulation_events:[
           {time:new Date(now-30000).toISOString(),event:"overload",total:{l1:70},limits:{l1:60},excess:{l1:10}},
           {time:new Date(now-25000).toISOString(),event:"calculation_step",charger:"Borne 03",before_a:16,after_a:15,phases:["l1"]},
-          {time:new Date(now-20000).toISOString(),event:"calculation_result",targets:{"Borne 03":12},remaining:{l1:0}},
-          {time:new Date(now-10000).toISOString(),event:"command",charger:"Borne 03",action:"reduce",target:12},
+          {time:new Date(now-20000).toISOString(),event:"calculation_result",targets:{"Borne 03":12},actions:[{charger:"Borne 03",action:"reduce",before_a:16,target:12,delta_a:-4}],remaining:{l1:0}},
+          {time:new Date(now-10000).toISOString(),event:"command",charger:"Borne 03",action:"reduce",target:12,before_a:16,delta_a:-4},
           {time:new Date(now-5000).toISOString(),event:"acknowledged",charger:"Borne 03",action:"reduce",target:12}
         ]
       };
@@ -99,6 +99,7 @@ const { chromium } = require("playwright");
         window.commands.push(msg);
         if(msg.type.endsWith("/dashboard"))return structuredClone(window.entries);
         const e=window.entries.find(x=>x.id===msg.entry);
+        if(msg.type.endsWith("/diagnostics"))return {version,installation:e.name,events:e.operational_events};
         if(msg.type.endsWith("/history")){
           const all=e.id==="simulation"?window.points:[{seq:1,time:now-5000,total:[21,13,16],limit:[30,30,30],chargers:{}},{seq:2,time:now,total:[22,15,16],limit:[30,30,30],chargers:{}}];
           const reset=msg.stream!==e.history_stream||msg.after===undefined;
@@ -131,7 +132,14 @@ const { chromium } = require("playwright");
     const colors=await page.locator(".station .swatch").evaluateAll(nodes=>nodes.map(n=>n.style.background));
     assert.equal(new Set(colors).size,20);
     assert.ok(await page.locator(".graph").first().getByText("Mesures indisponibles",{exact:false}).isVisible());
-    assert.match(await page.locator(".audit-list .event").first().innerText(),/Commande confirmée/);
+    assert.match(await page.locator(".audit-list .event").first().innerText(),/Seuil dépassé/);
+    assert.match(await page.locator(".audit-list .event").last().innerText(),/Commande confirmée/);
+    assert.match(await page.locator(".audit-list .event").nth(2).innerText(),/16,0 A → 12,0 A \[-4,0 A\]/);
+    await page.getByText("Actions correctives",{exact:true}).click();
+    assert.match(await page.locator(".audit-list .event").nth(1).innerText(),/16,0 A → 12,0 A \[-4,0 A\]/);
+    const diagnosticDownload=page.waitForEvent("download");
+    await page.getByRole("button",{name:"Télécharger le diagnostic"}).click();
+    assert.match((await diagnosticDownload).suggestedFilename(),/^ev-load-manager-.*\.json$/);
     assert.equal(await page.locator(".audit-list .event").count(),4);
     await page.getByLabel("Calculs détaillés").check();
     await page.getByText("Étape virtuelle",{exact:true}).waitFor();

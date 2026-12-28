@@ -1,14 +1,13 @@
 """Non-blocking, per-phase EV charge regulation for Home Assistant.
 
-Commands are dispatched in waves: one amp per eligible charger, with no wait for
-another charger's acknowledgement. Each pending action is retried independently.
+Reductions are planned together; upward recovery is globally paced.
 """
 from __future__ import annotations
 
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from math import isfinite
 from datetime import timedelta
@@ -28,6 +27,13 @@ from .sensor import current_in_amp
 
 _LOGGER = logging.getLogger(__name__)
 EPS = 0.05
+PHYSICAL_TOLERANCE = 0.4
+RECOVERY_STABLE_SECONDS = 15.0
+RECOVERY_INTERVAL_SECONDS = 10.0
+RECOVERY_HEADROOM_A = 3.0
+SIMULATION_RESERVE_A = 2.0
+OVERLOAD_REMINDER_SECONDS = 30.0
+PHYSICAL_MAX_WAIT_SECONDS = 90.0
 
 
 @dataclass
@@ -42,6 +48,9 @@ class Pending:
     measured_at_send: dict[str, float | None] | None = None
     best_measured: dict[str, float | None] | None = None
     last_progress_at: float | None = None
+    entity_confirmed: bool = False
+    service_error: str | None = None
+    command_id: int | None = None
 
 
 def _number(hass: HomeAssistant, entity_id: str | None) -> float | None:
@@ -67,6 +76,7 @@ class LoadController:
         self.remove_callbacks = []
         self.pending: dict[str, Pending] = {}
         self.ready_at: dict[str, float] = {}
+        self.failed_stop_until: dict[str, float] = {}
         self.startup_grace_until: dict[str, float] = {}
         self._dirty = False
         self._task: asyncio.Task | None = None
@@ -74,10 +84,17 @@ class LoadController:
         self._stopping = False
         self._last_error: str | None = None
         self._last_notification: str | None = None
-        self.audit = deque(maxlen=200)
-        self.dashboard_audit = deque(maxlen=200)
+        self.audit = deque(maxlen=4000)
+        self.dashboard_audit = deque(maxlen=500)
         self.manual_limits = dict(getattr(self.runtime, 'manual_limits', {}))
         self._previous_overload = None
+        self._last_overload_report = 0.0
+        self._normal_since: float | None = None
+        self._next_recovery_at = 0.0
+        self._residual = None
+        self._last_residual_report = 0.0
+        self._sequence = 0
+        self._command_sequence = 0
         self._limit_unavailable = False
 
     def _options(self) -> dict:
@@ -149,7 +166,9 @@ class LoadController:
         Logs are available via HA logbook, integration logger, custom event,
         and the last 20 items on the installation status sensor.
         """
+        self._sequence += 1
         entry = {
+            "seq": self._sequence,
             "time": datetime.now(timezone.utc).isoformat(),
             "event": event,
             "entry_id": self.entry.entry_id,
@@ -159,9 +178,12 @@ class LoadController:
         # Preserve operational events even when a large virtual plan has many steps.
         if event not in ("calculation_step", "physical_progress", "calculation_start"):
             self.dashboard_audit.append(entry)
+        if event in ("calculation_step", "physical_progress", "calculation_start"):
+            _LOGGER.debug("EV Load Manager | %s | %s", event, data)
+            return
         _LOGGER.info("EV Load Manager | %s | %s", event, data)
         self.hass.bus.async_fire("ev_load_manager_audit", entry)
-        # Home Assistant logbook persists operational traces in Recorder.
+        # HA Logbook persists operational traces; virtual steps stay in memory.
         message = f"{event}: " + ", ".join(f"{k}={v}" for k, v in data.items())
         self.hass.async_create_task(self._logbook(message))
 
@@ -200,9 +222,9 @@ class LoadController:
             "ev_load_manager_snapshot_updated", {"entry_id": self.entry.entry_id}
         )
 
-    async def _remember(self, sub, setpoint: float):
+    async def _remember(self, sub, setpoint: float, *, persist=True):
         if sub.subentry_id in self.runtime.snapshots:
-            return
+            return False
         state = self.hass.states.get(sub.data[CONF_CONTROL])
         self.runtime.snapshots[sub.subentry_id] = {
             "initial_current_a": setpoint,
@@ -214,7 +236,9 @@ class LoadController:
             },
             "stopped_by_module": False,
         }
-        await self._persist()
+        if persist:
+            await self._persist()
+        return True
 
     def _state(self):
         data = self._options()
@@ -244,29 +268,11 @@ class LoadController:
             ))
         return totals, limits, chargers
 
-    def _acknowledged(self, sub, pending: Pending) -> bool:
+    def _entity_acknowledged(self, sub, pending: Pending) -> bool:
         d = sub.data
         if pending.action in ("reduce", "restore", "prepare_restart"):
             value = _number(self.hass, d[CONF_SETPOINT])
-            if value is None or abs(value - float(pending.target)) > 0.1:
-                return False
-            if pending.action == "reduce" and pending.measured_at_send:
-                # HA may acknowledge the setpoint before the physical output
-                # changes. Require the requested reduction on each phase
-                # that was actually drawing current when the wave was sent.
-                reduction = max(
-                    0.0, (pending.source_setpoint or 0.0) - float(pending.target)
-                )
-                for phase, initial in pending.measured_at_send.items():
-                    if initial is None:
-                        return False
-                    if initial <= EPS:
-                        continue
-                    entity = d.get(f"{CONF_CURRENT_PREFIX}{phase}")
-                    actual = current_in_amp(self.hass, entity)
-                    if actual is None or actual > max(0.0, initial - reduction) + 0.4:
-                        return False
-            return True
+            return value is not None and abs(value - float(pending.target)) <= 0.1
         state = self.hass.states.get(d[CONF_CONTROL])
         if state is None:
             return False
@@ -277,6 +283,30 @@ class LoadController:
             except (ValueError, TypeError):
                 return False
         return state.state == pending.target
+
+    def _measured(self, sub):
+        return {p: current_in_amp(self.hass, sub.data.get(f"{CONF_CURRENT_PREFIX}{p}"))
+                if sub.data.get(f"{CONF_CURRENT_PREFIX}{p}") else 0.0 for p in PHASES}
+
+    def _acknowledged(self, sub, pending: Pending) -> bool:
+        if not self._entity_acknowledged(sub, pending):
+            return False
+        if pending.action not in ("reduce", "stop"):
+            return True
+        # Confirm the authorization, then the actual ceiling. A vehicle
+        # drawing 14 A under a 16 A authorization can satisfy 10 A at 10 A,
+        # not at 8 A. A ramp or a taper need never draw the previous setpoint.
+        target = 0.0 if pending.action == "stop" else float(pending.target)
+        return all(v is not None and abs(v) <= target + PHYSICAL_TOLERANCE
+                   for v in self._measured(sub).values())
+
+    def _command_details(self, pending):
+        before = pending.source_setpoint
+        delta = (float(pending.target) - before
+                 if before is not None and isinstance(pending.target, (int, float))
+                 and pending.action in ("reduce", "restore", "prepare_restart") else None)
+        return {"action": pending.action, "target": pending.target, "before_a": before,
+                "delta_a": delta, "command_id": pending.command_id}
 
     async def _send(self, sub, pending: Pending) -> None:
         """Send one service call; do not wait for acknowledgement here."""
@@ -316,7 +346,10 @@ class LoadController:
                 self._send(sub, pending),
                 timeout=float(self._setting(CONF_ACK_TIMEOUT, DEFAULT_ACK_TIMEOUT)),
             )
-        except Exception:
+        except Exception as exc:
+            pending.service_error = f"{type(exc).__name__}: {exc}"
+            self._record("command_error", charger=sub.title, **self._command_details(pending),
+                         message=pending.service_error)
             _LOGGER.exception("Service call failed for %s (%s)", sub.title, pending.action)
         finally:
             pending.sending = False
@@ -330,20 +363,19 @@ class LoadController:
     async def _issue(self, sub, action: str, target: float | str, now: float):
         if sub.subentry_id in self.pending:
             return False
-        source = _number(self.hass, sub.data[CONF_SETPOINT]) if action == "reduce" else None
-        before = ({
-            phase: current_in_amp(
-                self.hass, sub.data.get(f"{CONF_CURRENT_PREFIX}{phase}")
-            ) if sub.data.get(f"{CONF_CURRENT_PREFIX}{phase}") else 0.0
-            for phase in PHASES
-        } if action == "reduce" else None)
+        source = _number(self.hass, sub.data[CONF_SETPOINT])
+        before = self._measured(sub) if action in ("reduce", "stop") else None
+        self._command_sequence += 1
         pending = Pending(action=action, target=target, sent_at=now, attempts=1,
                           sending=True, source_setpoint=source,
                           measured_at_send=before,
                           best_measured=dict(before) if before else None,
-                          last_progress_at=now)
+                          last_progress_at=now, command_id=self._command_sequence)
         self.pending[sub.subentry_id] = pending
-        self._record("command", charger=sub.title, action=action, target=target)
+        self._record("command", charger=sub.title, **self._command_details(pending),
+                     measured_before=before)
+        if action in ("restore", "prepare_restart", "start"):
+            self._next_recovery_at = now + RECOVERY_INTERVAL_SECONDS
         if action == "start":
             # Guard the first physical ramp BEFORE the control entity may
             # flip to "active". _prune_snapshots runs ahead of ack processing.
@@ -357,10 +389,10 @@ class LoadController:
 
         A change of at least 0.5 A beats the 0.2 A random noise expected on
         each phase in the test simulator. This refreshes the inactivity timer,
-        not the absolute deadline; the full commanded reduction must still
-        be measured before the action is acknowledged.
+        not the absolute deadline; measured current must reach the requested
+        ceiling before the action is acknowledged.
         """
-        if pending.action != "reduce" or not pending.best_measured:
+        if pending.action not in ("reduce", "stop") or not pending.best_measured:
             return
         advanced = False
         for phase, previous in pending.best_measured.items():
@@ -384,9 +416,17 @@ class LoadController:
             if sub is None:
                 self.pending.pop(sid, None)
                 continue
+            if pending.sending:
+                continue
+            if self._entity_acknowledged(sub, pending) and not pending.entity_confirmed:
+                pending.entity_confirmed = True
+                pending.last_progress_at = now
+                if not self._acknowledged(sub, pending):
+                    self._record("entity_confirmed", charger=sub.title,
+                                 **self._command_details(pending), measured=self._measured(sub))
             if self._acknowledged(sub, pending):
                 self._record("acknowledged", charger=sub.title,
-                             action=pending.action, target=pending.target)
+                             **self._command_details(pending), measured=self._measured(sub))
                 self.pending.pop(sid, None)
                 self.ready_at[sid] = now + settle
                 if pending.action == "stop":
@@ -411,20 +451,24 @@ class LoadController:
                             await self._persist()
                 continue
             self._physical_progress(sub, pending, now)
-            if pending.sending or now - (
-                pending.last_progress_at if pending.last_progress_at is not None
-                else pending.sent_at
-            ) < delay:
+            if (not pending.service_error and now - pending.sent_at < PHYSICAL_MAX_WAIT_SECONDS
+                    and now - (pending.last_progress_at if pending.last_progress_at is not None
+                               else pending.sent_at) < delay):
                 continue
             self.pending.pop(sid, None)
-            self._record("ack_timeout", charger=sub.title,
-                         action=pending.action, target=pending.target,
-                         delay_seconds=delay)
+            self._record("ack_timeout", charger=sub.title, **self._command_details(pending),
+                         delay_seconds=round(max(0, now - pending.sent_at), 2),
+                         reason=("service_error" if pending.service_error else
+                                 "physical_response" if pending.entity_confirmed else "entity_state"),
+                         service_error=pending.service_error, measured=self._measured(sub),
+                         observed_setpoint=_number(self.hass, sub.data[CONF_SETPOINT]))
             if pending.action in ("reduce", "restore", "start", "prepare_restart"):
                 # No retry: the next action is immediate stop. Other charger
                 # acknowledgements do not hold up this decision.
                 await self._issue(sub, "stop", sub.data[CONF_STOP], now)
             elif pending.action == "stop":
+                self.ready_at[sid] = now + delay
+                self.failed_stop_until[sid] = now + delay
                 await self._notify_error(
                     f"Charger {sub.title} did not acknowledge stop. Check the physical installation."
                 )
@@ -440,11 +484,12 @@ class LoadController:
             snap = self.runtime.snapshots.get(sid)
             if snap is None:
                 continue
-            # At actual zero current, discard the obsolete original charge
-            # even if a setpoint acknowledgement is still outstanding.
+            # Zero draw can indicate completion, but not during a pending
+            # command or a known ramp.
             no_draw = all(value is not None and abs(value) <= EPS
                           for value in charger.currents.values())
-            if (charger.active and no_draw
+            if (charger.active and no_draw and sid not in self.pending
+                    and not any(self._forecast(charger, next(s for s in self._subs() if s.subentry_id == sid)).values())
                     and asyncio.get_running_loop().time() >=
                     self.startup_grace_until.get(sid, 0)):
                 self.pending.pop(sid, None)
@@ -466,143 +511,214 @@ class LoadController:
         if changed:
             await self._persist()
 
-    async def _run_once(self):
-        now = asyncio.get_running_loop().time()
+    def _forecast(self, charger, sub):
+        """Conservative per-phase ceiling for a simulator ramp.
+
+        Read only the imported station's HA number attributes; installations
+        without metadata continue to use measured currents, never invented phases.
+        """
+        measured = dict(charger.currents)
+        if not charger.active or not self.entry.data.get("simulator_entry_id"):
+            return measured
+        entity = self.hass.states.get(sub.data[CONF_SETPOINT])
+        attrs = getattr(entity, "attributes", {})
+        phases = attrs.get("simulator_active_phases")
+        demand = attrs.get("simulator_vehicle_demand_a")
+        if (not isinstance(phases, (list, tuple)) or not phases
+                or any(p not in PHASES for p in phases)
+                or not isinstance(demand, (float, int)) or not isfinite(demand)
+                or charger.setpoint is None):
+            return measured
+        ceiling = min(demand, charger.setpoint)
+        expected = attrs.get("simulator_expected_draw_a")
+        if isinstance(expected, (float, int)) and isfinite(expected) and expected >= 0:
+            ceiling = min(ceiling, expected)
+        return {p: (None if measured[p] is None else
+                    max(measured[p], ceiling) if p in phases else measured[p])
+                for p in PHASES}
+
+    def _project(self, totals, chargers, subs):
+        """Account for remaining physical effects, not original deltas twice."""
+        projected_totals = dict(totals)
+        projected_chargers = []
+        for c in chargers:
+            forecast = self._forecast(c, subs[c.identifier])
+            pending = self.pending.get(c.identifier)
+            if pending and pending.action in ("reduce", "stop"):
+                target = float(pending.target) if pending.action == "reduce" else 0.0
+                forecast = {p: min(v, target) if v is not None else None
+                            for p, v in forecast.items()}
+            for p in PHASES:
+                if forecast[p] is not None and c.currents[p] is not None:
+                    projected_totals[p] += forecast[p] - c.currents[p]
+            projected_chargers.append(replace(c, currents=forecast))
+        return {p: max(0.0, v) for p,v in projected_totals.items()}, projected_chargers
+
+    async def _run_once(self, now=None):
+        now = asyncio.get_running_loop().time() if now is None else now
         subs = {s.subentry_id: s for s in self._subs()}
         totals, limits, chargers = self._state()
-        # Completion (actual current 0 while active) invalidates the old
-        # charging session before a pending timeout can force an extra stop.
-        await self._prune_snapshots(chargers)
-        await self._expire_pending(subs, now)
         limit_missing = any(value is None for value in limits.values())
         if limit_missing != self._limit_unavailable:
             self._limit_unavailable = limit_missing
             self._record("limit_unavailable" if limit_missing else "limit_available",
                          entity=self._options().get(CONF_LIMIT_ENTITY))
         over = excesses(totals, limits)
-        if any(v is None for v in over.values()):
-            return
-        hot = {p for p in PHASES if over[p] > EPS}
-        ready = [c for c in chargers
-                 if c.identifier not in self.pending
-                 and now >= self.ready_at.get(c.identifier, 0)]
+        missing = any(v is None for v in over.values())
+        hot = {p for p in PHASES if over[p] is not None and over[p] > EPS} if not missing else set()
         if hot:
             excess = {p: round(float(over[p]), 3) for p in PHASES}
-            if self._previous_overload != excess:
+            if self._previous_overload is None:
                 self._record("overload", total=totals, limits=limits, excess=excess)
-                self._previous_overload = excess
-
-            # Unreliable chargers are stopped, rather than treated as 0 A.
-            invalid = [c for c in ready if c.active and (
-                c.setpoint is None or any(x is None for x in c.currents.values())
-            )]
-            for charger in invalid:
-                sub = subs[charger.identifier]
-                if charger.setpoint is not None:
-                    await self._remember(sub, charger.setpoint)
-                await self._issue(sub, "stop", sub.data[CONF_STOP], now)
-
-            # Pending reductions must be accounted for in virtual planning,
-            # so slow physical ramps cannot make us plan the same amps twice.
-            reserved = {}
-            for c in chargers:
-                pending = self.pending.get(c.identifier)
-                if pending is not None and pending.action == "reduce" and c.setpoint is not None:
-                    baseline = pending.source_setpoint if pending.source_setpoint is not None else c.setpoint
-                    reserved[c.identifier] = max(0.0, baseline - float(pending.target))
-
-            blocked = frozenset(
-                {c.identifier for c in chargers if
-                 c.identifier in self.pending or
-                 now < self.ready_at.get(c.identifier, 0)}
-                | {c.identifier for c in invalid}
-            )
-            plan = plan_reductions(
-                totals, limits, chargers, reserved=reserved,
-                unavailable_ids=blocked,
-            )
-            if plan.steps:
-                self._record("calculation_start", excess=excess,
-                             chargers=len(chargers))
-                for position, (sid, phase_names, before, after) in enumerate(plan.steps, 1):
-                    self._record("calculation_step", step=position,
-                                 charger=subs[sid].title, phases=phase_names,
-                                 before_a=before, after_a=after)
-                self._record("calculation_result",
-                             targets={subs[sid].title: target
-                                      for sid, target in plan.targets.items()},
-                             remaining=plan.remaining)
-            for sid, target in plan.targets.items():
-                charger = next(c for c in chargers if c.identifier == sid)
-                sub = subs[sid]
-                await self._remember(sub, float(charger.setpoint))
-                await self._issue(sub, "reduce", target, now)
-
-            # No stop based only on stale physical readings: await any
-            # outstanding reductions first. Once exhausted, stop a charger at
-            # minimum only if overload persists.
-            if not self.pending and any(value > EPS for value in plan.remaining.values()):
-                minimum = sorted(
-                    (c for c in ready if c.active and c.setpoint is not None
-                     and c.identifier not in plan.targets
-                     and c.largest_draw(hot) > EPS),
-                    key=lambda c: (-c.largest_draw(hot), c.identifier),
-                )
-                residual = dict(plan.remaining)
-                for charger in minimum:
-                    if not any(residual[p] > EPS for p in charger.phases()):
-                        continue
-                    sub = subs[charger.identifier]
-                    await self._remember(sub, float(charger.setpoint))
-                    await self._issue(sub, "stop", sub.data[CONF_STOP], now)
-                    for phase in charger.phases():
-                        residual[phase] = max(0.0, residual[phase] - (
-                            charger.currents[phase] or 0.0))
-            return
-        if self._previous_overload is not None:
+                self._last_overload_report = now
+            elif now - self._last_overload_report >= OVERLOAD_REMINDER_SECONDS:
+                self._record("overload_persists", total=totals, limits=limits, excess=excess)
+                self._last_overload_report = now
+            self._previous_overload = excess
+            self._normal_since = None
+        elif not missing and self._previous_overload is not None:
             self._record("overload_cleared", totals=totals)
             self._previous_overload = None
 
-        # Do not increase charge while still awaiting the outcome of shedding.
-        if self.pending:
+        await self._prune_snapshots(chargers)
+        await self._expire_pending(subs, now)
+        if missing:
+            self._normal_since = None
             return
-        # Previously stopped chargers have priority over already-running
-        # chargers, so they cannot starve while others are being restored.
+        # A fresh evaluation is requested for changes during the await.
+        projected_totals, projected = self._project(totals, chargers, subs)
+        projected_over = excesses(projected_totals, limits)
+        projected_hot = {p for p in PHASES if projected_over[p] > EPS}
+        if hot or projected_hot:
+            self._normal_since = None
+            self._next_recovery_at = max(self._next_recovery_at, now + RECOVERY_STABLE_SECONDS)
+            # Do not let a post-ack cooldown block an urgent downward action.
+            # A reduction already accepted by the station may be tightened if
+            # projected load is still excessive. Never race unaccepted calls.
+            tighten = {sid for sid, p in self.pending.items()
+                       if p.action == "reduce" and p.entity_confirmed and not p.sending
+                       and not p.service_error}
+            blocked = (frozenset(self.pending) - tighten) | frozenset(
+                sid for sid, until in self.failed_stop_until.items() if now < until)
+            ready = [c for c in projected if c.identifier not in blocked]
+            invalid = [c for c in ready if c.active and (
+                c.setpoint is None or any(x is None for x in c.currents.values()))]
+            invalid_ids = {c.identifier for c in invalid}
+            reserve = SIMULATION_RESERVE_A if self.entry.data.get("simulator_entry_id") else 0.0
+            planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot else limits[p]
+                               for p in PHASES}
+            plan = plan_reductions(projected_totals, planning_limits, projected,
+                                   unavailable_ids=blocked | invalid_ids, allow_stops=True,
+                                   stop_reserve={p: limits[p]-planning_limits[p] for p in PHASES})
+            targets = dict(plan.targets)
+            actions = []
+            by_id = {c.identifier: c for c in chargers}
+            for sid, target in targets.items():
+                actions.append((sid, "reduce", target))
+            for sid in (*plan.stops, *sorted(invalid_ids)):
+                actions.append((sid, "stop", subs[sid].data[CONF_STOP]))
+            # Report residual against the ACTUAL limit, not the buffer.
+            remaining = {p: round(max(0, plan.remaining[p] - (limits[p] - planning_limits[p])), 3)
+                         for p in PHASES}
+            if actions:
+                if not hot and projected_hot:
+                    self._record("anticipated_overload", total=projected_totals,
+                                 limits=limits, excess=projected_over)
+                self._record("calculation_start", excess=projected_over, chargers=len(chargers))
+                for position, (sid, phase_names, before, after) in enumerate(plan.steps, 1):
+                    self._record("calculation_step", step=position,
+                                 charger=subs[sid].title, phases=phase_names.split(","),
+                                 before_a=before, after_a=after)
+                self._record("calculation_result",
+                             targets={subs[sid].title: target for sid, target in targets.items()},
+                             actions=[{"charger": subs[sid].title, "action": action,
+                                       "before_a": by_id[sid].setpoint, "target": target,
+                                       "delta_a": (target - by_id[sid].setpoint if action == "reduce" else None)}
+                                      for sid, action, target in actions],
+                             remaining=remaining)
+                changed = False
+                for sid, action, target in actions:
+                    if by_id[sid].setpoint is not None:
+                        changed |= await self._remember(subs[sid], float(by_id[sid].setpoint), persist=False)
+                if changed:
+                    await self._persist()
+                for sid, action, target in actions:
+                    if sid in tighten:
+                        old = self.pending.pop(sid)
+                        self._record("command_superseded", charger=subs[sid].title,
+                                     **self._command_details(old),
+                                     replacement_action=action, replacement_target=target)
+                    await self._issue(subs[sid], action, target, now)
+            if any(v > EPS for v in remaining.values()):
+                # Residual is only possible if all currently available capacity
+                # is exhausted, a command is pending, or non-EV load alone is too high.
+                reason = "pending_commands" if self.pending else "insufficient_capacity"
+                if self._residual != reason or now - self._last_residual_report >= OVERLOAD_REMINDER_SECONDS:
+                    self._record("residual_overload", remaining=remaining, reason=reason)
+                    self._last_residual_report = now
+                self._residual = reason
+            else:
+                self._residual = None
+            return
+
+        self._residual = None
+        if self.pending:
+            self._normal_since = None
+            return
+        if self._normal_since is None:
+            self._normal_since = now
+            return
+        if (now - self._normal_since < RECOVERY_STABLE_SECONDS
+                or now < self._next_recovery_at):
+            return
+        ready = [c for c in chargers if now >= self.ready_at.get(c.identifier, 0)]
+        # Recovery reserves existing authorizations, not just transient measured
+        # values. One global increase at most every 10 seconds, with 3 A margin
+        # AFTER the increase. A new overload always interrupts recovery.
+        margin = {p: limits[p] - projected_totals[p] for p in PHASES}
+        for c in projected:
+            if not c.active or c.setpoint is None:
+                continue
+            state = self.hass.states.get(subs[c.identifier].data[CONF_SETPOINT])
+            if self.entry.data.get("simulator_entry_id") and getattr(state, "attributes", {}).get("simulator_active_phases"):
+                continue
+            for p in c.phases():
+                margin[p] -= max(0, c.setpoint - (c.currents[p] or 0))
         for c in sorted(ready, key=lambda c: c.identifier):
             snap = self.runtime.snapshots.get(c.identifier)
-            if not snap or not snap.get("stopped_by_module"):
+            if not snap or not snap.get("stopped_by_module") or c.active:
                 continue
-            # Wait for the stop ramp to physically reach zero before restart.
             if any(v is None or v > EPS for v in c.currents.values()):
                 continue
-            if snap.get("initial_command") != subs[c.identifier].data[CONF_START]:
+            sub = subs[c.identifier]
+            if snap.get("initial_command") != sub.data[CONF_START]:
                 continue
             phase_currents = snap.get("initial_phase_currents_a") or {}
-            used = [p for p in PHASES if (phase_currents.get(p) or 0) > EPS]
+            state = self.hass.states.get(sub.data[CONF_SETPOINT])
+            phases = getattr(state, "attributes", {}).get("simulator_active_phases") if self.entry.data.get("simulator_entry_id") else None
+            used = list(phases) if phases and all(p in PHASES for p in phases) else [
+                p for p in PHASES if (phase_currents.get(p) or 0) > EPS]
             if not used:
                 used = list(PHASES)
-            required = c.setpoint if c.setpoint is not None else c.minimum
-            required = max(required, c.minimum)
-            if all(limits[p] - totals[p] >= required + 2 for p in used):
-                await self._issue(subs[c.identifier], "start",
-                                  subs[c.identifier].data[CONF_START], now)
-                return
-
-        margin = {p: limits[p] - totals[p] for p in PHASES}
+            if c.setpoint is None or not all(margin[p] >= c.minimum + RECOVERY_HEADROOM_A for p in used):
+                continue
+            if abs(c.setpoint - c.minimum) > EPS:
+                await self._issue(sub, "prepare_restart", c.minimum, now)
+            else:
+                await self._issue(sub, "start", sub.data[CONF_START], now)
+            return
+        # Active chargers: restore one amp globally, never past the initial setting.
         restore = [c for c in ready if c.active and c.original is not None
                    and c.setpoint is not None and c.phases()
-                   and c.setpoint + 1 <= min(c.original, c.maximum) + EPS
+                   and c.setpoint + EPS < min(c.original, c.maximum)
                    and all(v is not None for v in c.currents.values())]
-        restore.sort(key=lambda c: (
-            sum(c.currents[p] or 0 for p in PHASES),
-            -(c.original - c.setpoint), c.identifier,
-        ))
+        restore.sort(key=lambda c: (sum(c.currents[p] or 0 for p in PHASES),
+                                    -(c.original - c.setpoint), c.identifier))
         for c in restore:
-            if all(margin[p] >= 2 for p in c.phases()):
-                await self._issue(subs[c.identifier], "restore",
-                                  round(c.setpoint + 1, 3), now)
-                for p in c.phases():
-                    margin[p] -= 1
+            target = min(c.original, c.maximum, round(c.setpoint + 1, 3))
+            if all(margin[p] >= RECOVERY_HEADROOM_A + target - c.setpoint for p in c.phases()):
+                await self._issue(subs[c.identifier], "restore", target, now)
+                return
 
     async def async_evaluate(self):
         """Catch errors, notify the user, and re-run for coalesced events."""
@@ -611,6 +727,9 @@ class LoadController:
             return
         async with self.lock:
             while self._dirty and not self._stopping:
+                # A HA sensor update wave publishes L1/L2/L3 and individual
+                # charger currents separately; coalesce the short burst.
+                await asyncio.sleep(0.05)
                 self._dirty = False
                 try:
                     await self._run_once()

@@ -24,4 +24,4 @@ DEFAULT_SETTLE_DELAY = 1.0
 # Revision of native options; invalidates old dashboard limit overrides.
 CONF_LIMIT_REVISION = "manual_limits_revision"
 
-VERSION = "0.5.4"
+VERSION = "0.5.5"

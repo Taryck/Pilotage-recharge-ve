@@ -1,6 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
-const VERSION = "0.5.4";
+const VERSION = "0.5.5";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
@@ -34,6 +34,12 @@ const WORDS = {
     physical_progress:"Courant en baisse", reduce:"Réduction", restore:"Augmentation",
     prepare_restart:"Préparation reprise", startAction:"Redémarrage", stopAction:"Arrêt",
     minutes:"min", second:"s", remaining:"Excès résiduel", operation:"Actions correctives",
+    diagnostic:"Télécharger le diagnostic", overload_persists:"Dépassement persistant",
+    anticipated_overload:"Dépassement anticipé", residual_overload:"Dépassement non résolu",
+    entity_confirmed:"Commande acceptée · attente physique", command_error:"Erreur de transmission", command_superseded:"Commande remplacée par une réduction plus forte",
+    pending_commands:"Commandes en cours de confirmation", insufficient_capacity:"Marge insuffisante malgré les bornes disponibles",
+    physical_response:"Réponse physique non confirmée", entity_state:"État de commande non confirmé", service_error:"Erreur de service HA",
+    observed:"Consigne constatée", measured:"Courant mesuré", sequence:"Événement",
   },
   en: {
     title:"EV charging manager", installation:"Installation", simulated:"Simulation", physical:"Physical installation",
@@ -65,6 +71,12 @@ const WORDS = {
     physical_progress:"Current decreasing", reduce:"Reduction", restore:"Increase",
     prepare_restart:"Prepare restart", startAction:"Restart", stopAction:"Stop",
     minutes:"min", second:"s", remaining:"Residual excess", operation:"Corrective actions",
+    diagnostic:"Download diagnostics", overload_persists:"Persistent overload",
+    anticipated_overload:"Anticipated overload", residual_overload:"Unresolved overload",
+    entity_confirmed:"Command accepted · waiting for physical response", command_error:"Command dispatch error", command_superseded:"Command superseded by stronger shedding",
+    pending_commands:"Commands awaiting confirmation", insufficient_capacity:"Insufficient available capacity",
+    physical_response:"Physical response not confirmed", entity_state:"Command state not confirmed", service_error:"HA service error",
+    observed:"Observed setpoint", measured:"Measured current", sequence:"Event",
   }
 };
 
@@ -427,6 +439,15 @@ class Dashboard extends HTMLElement {
     editor.button.disabled=editor.input.disabled||!editor.dirty||!editor.input.checkValidity()||
       !Number.isFinite(editor.input.valueAsNumber)||editor.input.valueAsNumber===editor.current;
   }
+  async downloadDiagnostics() {
+    if(!this.selected)return;
+    try {
+      const data=await this._hass.callWS({type:DOMAIN+"/diagnostics",entry:this.selected});
+      const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+      const link=document.createElement("a");link.href=url;link.download="ev-load-manager-"+new Date().toISOString().replaceAll(":","-")+".json";link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(error){this.setNotice(error.message||String(error),true);}
+  }
   async apply(editor) {
     if(this.applying||editor.button.disabled)return;
     const entryId=this.selected;
@@ -503,6 +524,7 @@ class Dashboard extends HTMLElement {
       this.settingsButton.setAttribute("aria-expanded",String(!this.view.settings.hidden));
     });
     this.settingsButton.setAttribute("aria-expanded","false");
+    this.button(actions,this.t("diagnostic"),()=>this.downloadDiagnostics());
     this.settingsButton.disabled=true;
     this.installPicker.hidden=true;
     this.notice=node(this.main,"div","","notice");this.notice.setAttribute("role","status");
@@ -898,19 +920,30 @@ class Dashboard extends HTMLElement {
   eventInfo(event) {
     const k=event.event, name=event.charger||"";
     const perPhase=(data)=>PHASES.filter(p=>finite(data?.[p])).map(p=>p.toUpperCase()+" "+this.amps(data[p])).join(" · ");
-    const transition=(before,after)=>this.target(before)+" → "+this.target(after);
+    const transition=(before,after,delta)=>this.target(before)+" → "+this.target(after)+
+      (finite(delta)?" ["+(delta>0?"+":"")+(delta<0?"-":"")+this.amps(Math.abs(delta))+"]":"");
+    const commandLine=(e,showAction=true)=>(e.charger||"")+": "+(showAction?this.actionName(e.action)+" ":"")+
+      (finite(e.before_a)&&finite(e.target)&&finite(e.delta_a)?transition(e.before_a,e.target,e.delta_a):"→ "+this.target(e.target));
     const action=this.actionName(event.action),t=this.target(event.target);
-    if(k==="overload")return {key:"overloadEvent",color:"bad",body:PHASES.filter(p=>event.excess?.[p]>0).map(p=>p.toUpperCase()+" : "+this.amps(event.total?.[p])+" / "+this.amps(event.limits?.[p])+" (+"+this.amps(event.excess[p])+")")};
+    if(["overload","overload_persists","anticipated_overload"].includes(k))return {key:k==="overload"?"overloadEvent":k,color:k==="anticipated_overload"?"warn":"bad",body:PHASES.filter(p=>event.excess?.[p]>0).map(p=>p.toUpperCase()+" : "+this.amps(event.total?.[p])+" / "+this.amps(event.limits?.[p])+" (+"+this.amps(event.excess[p])+")")};
     if(k==="overload_cleared")return {key:k,color:"good",body:[perPhase(event.totals)]};
     if(k==="manual_limit")return {key:k,color:"info",body:[String(event.phase||"").toUpperCase()+" : "+(event.phase==="all"?this.target(event.target):transition(event.previous,event.target))]};
     if(k==="limit_unavailable"||k==="limit_available")return {key:k,color:k==="limit_unavailable"?"warn":"good",body:[event.entity||""]};
     if(k==="manual_setpoint")return {key:k,color:"info",body:[name+" · "+transition(event.previous,event.target)]};
-    if(k==="command")return {key:"commandEvent",color:event.action==="stop"||event.action==="reduce"?"warn":"info",body:[name+" · "+action+" → "+t]};
-    if(k==="acknowledged")return {key:k,color:"good",body:[name+" · "+action+" · "+t]};
-    if(k==="ack_timeout")return {key:k,color:"bad",body:[name+" · "+action+" · "+t,finite(event.delay_seconds)?this.fmt(event.delay_seconds,0)+" "+this.t("second"):""]};
+    if(k==="command")return {key:"commandEvent",color:event.action==="stop"||event.action==="reduce"?"warn":"info",body:[commandLine(event)]};
+    if(k==="acknowledged"||k==="entity_confirmed"||k==="command_superseded")return {key:k,color:k==="acknowledged"?"good":"info",body:[commandLine(event)]};
+    if(k==="command_error")return {key:k,color:"bad",body:[commandLine(event),event.message]};
+    if(k==="ack_timeout")return {key:k,color:"bad",body:[commandLine(event),event.reason?this.t(event.reason):"",finite(event.delay_seconds)?this.fmt(event.delay_seconds,1)+" "+this.t("second"):"",
+      finite(event.observed_setpoint)?this.t("observed")+" : "+this.amps(event.observed_setpoint):"",
+      event.measured?this.t("measured")+" : "+perPhase(event.measured):"",event.service_error||""]};
     if(k==="calculation_start")return {key:k,color:"info",body:[this.t("excess")+" : "+perPhase(event.excess)]};
-    if(k==="calculation_result")return {key:k,color:"info",body:[Object.keys(event.targets||{}).length+" "+this.t("chargers").toLowerCase()],
-      detail:[...Object.entries(event.targets||{}).map(([name,value])=>name+" → "+this.target(value)),this.t("remaining")+" : "+perPhase(event.remaining)]};
+    if(k==="calculation_result"){
+      const actions=event.actions||Object.entries(event.targets||{}).map(([charger,target])=>({charger,target}));
+      const remaining=Object.values(event.remaining||{}).some(v=>v>0.05);
+      return {key:k,color:remaining?"warn":"info",body:[actions.length+" "+this.t("chargers").toLowerCase()],
+        detail:[...actions.map(e=>commandLine(e,e.action==="stop")),this.t("remaining")+" : "+perPhase(event.remaining)]};
+    }
+    if(k==="residual_overload")return {key:k,color:"bad",body:[this.t(event.reason),perPhase(event.remaining)]};
     if(k==="calculation_step")return {key:k,color:"info",body:[name+" · "+transition(event.before_a,event.after_a),(event.phases||[]).map(p=>p.toUpperCase()).join(", ")]};
     if(k==="physical_progress")return {key:k,color:"info",body:[name+" · "+perPhase(event.currents)]};
     if(k==="error")return {key:k,color:"bad",body:[event.message||""]};
@@ -920,24 +953,25 @@ class Dashboard extends HTMLElement {
     const v=this.view;
     const operational=entry.operational_events||[];
     const raw=entry.recent_regulation_events||[];
-    const all=v.detailed.checked?[...new Map([...operational,...raw].map(e=>[JSON.stringify(e),e])).values()].sort((a,b)=>String(a.time).localeCompare(String(b.time))):operational;
-    const audit=all.slice().reverse();
+    const all=v.detailed.checked?[...new Map([...operational,...raw].map(e=>[e.seq??JSON.stringify(e),e])).values()]:operational;
+    // Oldest first: read detection, corrective plan, command, confirmation.
+    const audit=all.slice().sort((a,b)=>finite(a.seq)&&finite(b.seq)?a.seq-b.seq:String(a.time).localeCompare(String(b.time)));
     const signature=JSON.stringify(audit);if(!force&&v.auditSignature===signature)return;v.auditSignature=signature;
     const open=new Set([...v.auditList.querySelectorAll("details[open]")].map(d=>d.dataset.key));
-    const scrollTop=v.auditList.scrollTop;v.auditList.replaceChildren();
+    const scrollTop=v.auditList.scrollTop;const following=v.auditList.scrollHeight-v.auditList.clientHeight-scrollTop<20;v.auditList.replaceChildren();
     v.eventCount.textContent=String(audit.length);
     if(!audit.length){node(v.auditList,"p",this.t("emptyAudit"),"empty");return;}
     audit.forEach((event,i)=>{
       const info=this.eventInfo(event),item=node(v.auditList,"article","","event");
       const head=node(item,"div","","event-top");node(head,"span",this.t(info.key),"event-title "+info.color);
       const time=node(head,"time",this.time(event.time,true));time.dateTime=event.time||"";
-      time.title=event.time||"";
+      time.title=(event.time||"")+(finite(event.seq)?" · "+this.t("sequence")+" "+event.seq:"");
       const body=node(item,"div","","event-body");
       for(const line of info.body.filter(Boolean))node(body,"div",line);
-      if(info.detail?.length){const d=node(body,"details");d.dataset.key=String(event.time)+event.event;d.open=open.has(d.dataset.key);
+      if(info.detail?.length){const d=node(body,"details");d.dataset.key=String(event.seq??event.time)+event.event;d.open=open.has(d.dataset.key);
         node(d,"summary",this.t("operation"));for(const line of info.detail.filter(Boolean))node(d,"div",line);}
     });
-    v.auditList.scrollTop=scrollTop;
+    v.auditList.scrollTop=following?v.auditList.scrollHeight:scrollTop;
   }
 }
 if(!customElements.get("ev-load-manager-panel"))customElements.define("ev-load-manager-panel",Dashboard);

@@ -171,7 +171,7 @@ def test_operational_journal_retains_events_after_many_virtual_steps():
             c._record("calculation_step", step=i)
         c._record("command", charger="charger_0", action="reduce", target=12)
         snap = model.capture(hass, entry, read_current)
-        assert len(snap["recent_regulation_events"]) == 200
+        assert len(snap["recent_regulation_events"]) == 252
         assert [x["event"] for x in snap["operational_events"]] == ["overload", "command"]
         await asyncio.gather(*tasks)
     asyncio.run(run())
