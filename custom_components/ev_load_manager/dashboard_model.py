@@ -55,7 +55,10 @@ def capture(hass, entry, read_current, *, include_audit=True):
     controller = runtime.controller
     config = {**entry.data, **entry.options}
     phase_entities = {p: config.get(CONF_CURRENT_PREFIX + p) for p in PHASES}
-    currents = {p: read_current(hass, phase_entities[p]) for p in PHASES}
+    # The sidebar's short in-memory history is live, not Recorder history.
+    # Only the linked controller may resolve the simulator's internal telemetry.
+    read_measurement = getattr(controller, "_read_current", lambda entity_id: read_current(hass, entity_id))
+    currents = {p: read_measurement(phase_entities[p]) for p in PHASES}
     limits = effective_limits(entry, lambda entity: read_current(hass, entity))
     efficiency = None
     if all(_finite(currents[p]) is not None and _finite(limits[p]) is not None and limits[p] > 0 for p in PHASES):
@@ -66,7 +69,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
             continue
         d = sub.data
         phases = {p: d.get(CONF_CURRENT_PREFIX + p) for p in PHASES}
-        values = {p: read_current(hass, phases[p]) if phases[p] else 0.0 for p in PHASES}
+        values = {p: read_measurement(phases[p]) if phases[p] else 0.0 for p in PHASES}
         control = hass.states.get(d.get(CONF_CONTROL)) if d.get(CONF_CONTROL) else None
         command = control.state if control is not None else None
         if command in ("unknown", "unavailable", ""):

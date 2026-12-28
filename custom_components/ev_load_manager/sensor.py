@@ -113,6 +113,7 @@ class ChargerStatus(ChargerBase):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["monitoring"]
     _attr_icon = "mdi:ev-station"
+    _unrecorded_attributes = frozenset(f"{p}_current_a" for p in PHASES)
 
     def __init__(self, hass, entry, sub):
         super().__init__(entry, sub)
@@ -163,6 +164,12 @@ class InstallationStatus(SensorEntity):
     _attr_icon = "mdi:transmission-tower"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["normal", "overload", "unavailable"]
+    # Audit is available in the dashboard/diagnostic; never duplicate the
+    # growing array of events in every historical state attribute blob.
+    _unrecorded_attributes = frozenset(
+        {"recent_regulation_events", "pending_commands"}
+        | {f"{p}_{name}_a" for p in PHASES for name in ("current", "excess")}
+    )
 
     def __init__(self, hass, entry):
         self.hass = hass
@@ -201,9 +208,9 @@ class InstallationStatus(SensorEntity):
 
     def _values(self):
         d = {**self.entry.data, **self.entry.options}
-        currents = {p: current_in_amp(self.hass, d.get(f"{CONF_CURRENT_PREFIX}{p}"))
-                    for p in PHASES}
         controller = getattr(self.entry.runtime_data, "controller", None)
+        read = controller._read_current if controller else lambda entity: current_in_amp(self.hass, entity)
+        currents = {p: read(d.get(f"{CONF_CURRENT_PREFIX}{p}")) for p in PHASES}
         d.update(controller.manual_limits if controller else self.entry.runtime_data.manual_limits)
         limits = resolve_limits(d, lambda entity: current_in_amp(self.hass, entity))
         return currents, limits
@@ -220,7 +227,7 @@ class InstallationStatus(SensorEntity):
         currents, limits = self._values()
         controller = getattr(self.entry.runtime_data, "controller", None)
         result = {
-            "recent_regulation_events": list(controller.audit)[-20:] if controller else [],
+            "recent_regulation_events": list(controller.dashboard_audit)[-20:] if controller else [],
             "limit_entity": ({**self.entry.data, **self.entry.options}).get(CONF_LIMIT_ENTITY),
             "pending_commands": {
                 sid: {"action": action.action, "target": action.target}

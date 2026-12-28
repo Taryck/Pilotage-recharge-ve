@@ -28,7 +28,26 @@ def load_model():
     return module
 
 
-def connect(controller, hass, stations, parking):
+def connect(controller, hass, stations, parking, sparse=False):
+    if sparse:
+        class Reader:
+            def read_live(self, entity_id):
+                if entity_id.startswith("sensor.installation_"):
+                    return {"current_a": parking.totals()[entity_id[-2:]]}
+                if entity_id.startswith("sensor."):
+                    sid, phase = entity_id[7:].rsplit("_", 1)
+                    if sid in stations:
+                        return {"current_a": stations[sid].current()[phase]}
+                if entity_id.startswith("number.") and entity_id[7:] in stations:
+                    c = stations[entity_id[7:]]
+                    return {"current_a": c.setpoint, "attributes": {
+                        "simulator_active_phases": list(c.active_phases),
+                        "simulator_vehicle_demand_a": c.vehicle_demand,
+                        "simulator_expected_draw_a": c.expected_draw,
+                        "simulator_session_state": c.state, "step": .1}}
+                return None
+        hass.data = {"charging_station_simulator_live_readers": {"paired-test": Reader()}}
+
     def publish():
         for sid,c in stations.items():
             hass.states.set("number."+sid,c.setpoint,{"simulator_active_phases":list(c.active_phases),
@@ -37,9 +56,11 @@ def connect(controller, hass, stations, parking):
                             "step": 0.1, "unit_of_measurement":"A"})
             hass.states.set("select."+sid,"Charging" if c.state=="charging" else "Stopped")
             for phase,value in c.current().items():
-                hass.states.set("sensor."+sid+"_"+phase,value)
+                if not sparse:
+                    hass.states.set("sensor."+sid+"_"+phase,value)
         for phase,value in parking.totals().items():
-            hass.states.set("sensor.installation_"+phase,value)
+            if not sparse:
+                hass.states.set("sensor.installation_"+phase,value)
     calls=[]
     async def service(domain,service,data,*,blocking):
         if domain in ("logbook","persistent_notification"):
@@ -62,7 +83,8 @@ def connect(controller, hass, stations, parking):
 
 
 @pytest.mark.parametrize("seed", [12, 42, 91])
-def test_paired_20_chargers_stable_after_perturbations(seed):
+@pytest.mark.parametrize("sparse", [False, True])
+def test_paired_20_chargers_stable_after_perturbations(seed, sparse):
     module = load_model()
 
     async def run():
@@ -77,7 +99,7 @@ def test_paired_20_chargers_stable_after_perturbations(seed):
             subs[sid].data.update(max_current=c.hardware_max,min_current=c.hardware_min)
             c.target_kwh=120  # sufficient duration for several minutes of real time
             assert c.start()
-        publish, calls = connect(controller, hass, stations, parking)
+        publish, calls = connect(controller, hass, stations, parking, sparse=sparse)
         clock=asyncio.get_running_loop().time()
         recorded=[]
         for tick in range(800):
@@ -111,7 +133,8 @@ def test_paired_20_chargers_stable_after_perturbations(seed):
     asyncio.run(run())
 
 
-def test_paired_reallocates_after_vehicles_complete_without_reserving_idle_setpoints():
+@pytest.mark.parametrize("sparse", [False, True])
+def test_paired_reallocates_after_vehicles_complete_without_reserving_idle_setpoints(sparse):
     module = load_model()
 
     async def run():
@@ -140,7 +163,7 @@ def test_paired_reallocates_after_vehicles_complete_without_reserving_idle_setpo
         done_id=list(stations)[-1]
         controller.runtime.snapshots[done_id]={"initial_current_a":48, "initial_command":"Charging",
             "initial_phase_currents_a":dict.fromkeys(PHASES,48), "stopped_by_module":True}
-        publish,calls=connect(controller,hass,stations,parking)
+        publish,calls=connect(controller,hass,stations,parking,sparse=sparse)
         clock=asyncio.get_running_loop().time()
         saw_reduction=False
         for tick in range(500):
