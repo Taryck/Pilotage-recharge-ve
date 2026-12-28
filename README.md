@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.7 : régulation du parking simulé indépendante de la fréquence de publication des capteurs HA.**
+**Version 0.5.8 : stratégie de délestage modulaire, consignes entières, reprise accélérée et isolation renforcée.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,37 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Version 0.5.8 — Consignes entières et reprise optimisée
+
+- Toutes les commandes de consigne sont en ampères entiers (pas de 1 A), y
+  compris en simulation. Les mesures conservent leurs décimales.
+- Équilibrer d'abord les intensités des bornes sur les phases en surcharge.
+  À égalité, réduire celle qui soulage le plus de phases ; s'il y a encore
+  égalité, préférer une borne monophasée pour préserver les autres phases.
+  À la reprise, utiliser en priorité les consignes les plus faibles et, à
+  égalité, les monophasées pour exploiter la capacité disponible.
+- Stratégie de réduction modulaire et personnalisable : API JSON v1, fichier
+  Jinja local optionnel et validation du plan avant les commandes.
+- Après stabilisation, utiliser la marge disponible jusqu'à 80 % de la limite
+  de la phase la plus contraignante, puis augmenter progressivement par pas
+  de 4 A maximum. Les hausses restent plafonnées par la demande, les limites
+  matérielles et la réserve de sécurité. Les bornes arrêtées par le pilotage
+  gardent la priorité de redémarrage lorsque leur minimum est disponible.
+- Le tableau indique les phases effectivement mesurées (Tri, L1, L2, L3) ;
+  aucun raccordement n'est inventé pour une borne sans mesure significative.
+- Isolation renforcée : les trois sources, consignes et commandes importées
+  doivent appartenir au parking virtuel lié dans le registre HA. Vérification
+  répétée avant toute commande ; les imports forgés sont refusés. Les flux
+  et paramètres rejettent les valeurs numériques non finies.
+- Les interfaces de modification et de diagnostic restent réservées aux
+  administrateurs. Les workflows de test utilisent des actions GitHub
+  épinglées à un commit et des permissions en lecture seule. La revue de code
+  et les tests ne remplacent pas une validation électrique ni un audit
+  d'intrusion complet. Les diagnostics peuvent contenir des mesures privées.
+
+Mettre à jour avec Charging Station Simulator 0.4.6 pour cette version du
+parking simulé.
 
 ## Version 0.5.7 — Télémétrie allégée
 
@@ -193,9 +224,9 @@ Sur événement de capteur ou à chaque intervalle de contrôle, on calcule les 
 
 1. Calculer l'intensité à récupérer pour chacune des phases en surcharge.
 2. Repérer les bornes qui consomment sur ces phases, en respectant leur intensité minimale configurable.
-3. Choisir virtuellement une borne triphasée en priorité, puis celle qui **consomme le plus** dans son groupe sur une phase en surcharge.
-4. En cas d'**égalité d'intensité**, choisir la borne **la plus proche de sa consigne de départ mémorisée**, c'est-à-dire celle qui a été le moins réduite. Cette règle favorise une borne encore à 8 A (si son vrai minimum permet de la réduire) plutôt qu'une borne initialement à 32 A déjà descendue à 8 A.
-5. Abaisser la consigne par pas d'environ 1 A effectif (jusqu'au dixième d'ampère dans le simulateur compatible) (sauter les consignes sans effet physique). Ne déduire que le courant réellement plafonné sur chaque phase.
+3. Choisir virtuellement la borne qui **consomme le plus** sur une phase en surcharge afin de rapprocher les intensités.
+4. En cas d'**égalité d'intensité**, choisir celle qui soulage le plus de phases surchargées ; à efficacité égale, préférer une monophasée. Ensuite, choisir la borne **la plus proche de sa consigne de départ mémorisée**, c'est-à-dire celle qui a été le moins réduite. Cette règle favorise une borne encore à 8 A (si son vrai minimum permet de la réduire) plutôt qu'une borne initialement à 32 A déjà descendue à 8 A.
+5. Abaisser la consigne par pas entiers de 1 A (sauter les consignes sans effet physique). Ne déduire que le courant réellement plafonné sur chaque phase.
 6. **Reclasser toutes les bornes** en tenant compte des valeurs projetées, puis refaire un pas virtuel de 1 A jusqu'à compenser tous les dépassements possibles.
 7. Regrouper les pas virtuels : une seule consigne finale par borne. Si les baisses ne suffisent pas, ajouter les arrêts nécessaires au même plan. Sauvegarder les snapshots en un lot puis envoyer toutes les commandes sans attendre la réponse des autres.
 8. Contrôler les nouvelles consignes **et les courants réellement mesurés**. En cas de non-confirmation après le délai configuré **sans progrès**, envoyer directement **l'arrêt** à la borne, **sans réessai**. Une borne qui continue effectivement à diminuer son courant n'est pas arrêtée uniquement parce qu'une grosse réduction prend plus longtemps.
@@ -211,11 +242,74 @@ Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas
 
 **Mémorisation :** la consigne initiale, la commande initiale et les courants initiaux sont sauvegardés sur disque **avant toute première réduction effective** et conservés pendant les vagues successives.
 
+### 2 bis. Personnaliser la stratégie de réduction
+
+Le contrôleur Home Assistant ne dépend pas d'une stratégie particulière.
+`planner.py` est le moteur pur et testable : il reçoit les mesures et les
+contraintes, valide les propositions et construit le plan final.
+`reduction_policy.py` permet d'utiliser un modèle Jinja sans modifier
+l'intégration ni les fichiers installés par HACS.
+
+1. Copier l'[exemple Jinja](custom_components/ev_load_manager/examples/reduction.jinja)
+   dans le répertoire de configuration HA sous le nom
+   `/config/ev_load_manager_reduction.jinja` (par exemple avec File editor).
+2. Modifier le fichier selon la stratégie souhaitée.
+3. Recharger l'intégration Gestion de recharge VE. Le fichier est lu à ce
+   moment, pas à chaque mesure. Le même fichier reçoit les identifiants de
+   toutes les installations et peut choisir une stratégie par installation.
+4. Pour revenir au comportement standard, supprimer ce fichier et recharger.
+
+**Contrat d'entrée v1** (valeurs en A ; `null` signifie indisponible ou
+non mémorisé) :
+
+| Variable | Contenu |
+|---|---|
+| `api_version` | 1 |
+| `installation` | `id`, `name`, `simulated` |
+| `phases.l1`, `phases.l2`, `phases.l3` | `measured_a`, `projected_a`, `limit_a` (limite dure), `target_a` (avec réserve), `reduce_a`, `available_a` (écarts positifs au target) |
+| `chargers` | Liste exhaustive des bornes, même arrêtées ou indisponibles |
+
+Chaque borne contient :
+
+| Champ | Signification |
+|---|---|
+| `id`, `name` | Identifiant stable de sous-entrée HA et libellé |
+| `currents_a` | Trois courants mesurés (L1, L2, L3) |
+| `projected_a` | Courants anticipés, tenant compte des commandes déjà envoyées |
+| `phases` | Phases qui consomment selon la prévision |
+| `setpoint_a`, `memorized_a` | Consigne courante et consigne de référence sauvegardée |
+| `min_a`, `max_a` | Bornes matérielles entières |
+| `active`, `editable` | Borne active et autorisée à être réduite |
+| `pending` | Commande en cours (`action`, `target`) ou null |
+
+**Sortie :** un objet JSON dont chaque clé est un identifiant de borne,
+et chaque valeur sa **nouvelle consigne entière**. Exemple :
+`{"id_borne_1": 12, "id_borne_2": 14}`. Ne pas inclure les bornes
+inchangées. `{}` laisse le moteur équilibré résoudre le dépassement.
+
+Le modèle est appelé uniquement lors du délestage. Il ne peut ni augmenter
+une consigne, ni choisir une entité HA, ni exécuter des services. Une
+proposition partielle est complétée par la stratégie standard ; les
+arrêts de dernier recours, la cadence de reprise, la mémoire et les
+confirmations restent gérés par le contrôleur. Toute proposition invalide
+est rejetée intégralement, avec retour automatique à la stratégie standard
+et événement dans le journal. Le modèle Jinja s'exécute sans API HA dans
+un environnement isolé, avec un budget d'attente de 250 ms ; les fichiers
+et résultats sont bornés en taille. Le modèle est du code de configuration
+réservé à un administrateur de confiance, pas du code à recevoir d'un tiers :
+un modèle volontairement gourmand peut encore consommer des ressources.
+Une erreur désactive le modèle jusqu'au prochain rechargement.
+
+Pour une stratégie Python avancée, le point d'extension pur est
+`reduction_context(...)` et le paramètre `proposal` de
+`plan_reductions(...)`. Aucune dépendance à Home Assistant n'est nécessaire
+pour les tests du moteur.
+
 ### 3. Restauration progressive
 
-Après 15 s de stabilité, avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Une augmentation est limitée à 4 A et vise une marge de 0,7 A après application. Les monophasées sont prioritaires. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
+Après 15 s de stabilité, avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Si une marge importante existe, une hausse peut porter le courant total à 80 % de la limite sur la phase la plus contraignante ; ensuite les hausses sont limitées à 4 A. La réserve de 0,7 A reste applicable. La reprise favorise les consignes les plus faibles ; à égalité, les monophasées utilisent en priorité les marges indépendantes. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
 
-Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage au sein de leur groupe mono/tri, sous réserve de marge pour leur courant minimal. La consigne est d'abord préparée à ce minimum. Une borne terminée n'est pas redémarrée.
+Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage avant les autres augmentations, sous réserve de marge pour leur courant minimal. La consigne est d'abord préparée à ce minimum. Une borne terminée n'est pas redémarrée.
 
 La restauration ne dépasse ni la consigne initiale mémorisée ni le nouveau maximum configuré. Le snapshot est supprimé lorsque la cible restaurable `min(consigne_initiale, nouveau_maximum)` est atteinte, même si le maximum a été réduit entre-temps.
 

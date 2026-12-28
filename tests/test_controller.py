@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 import importlib.util
 import logging
-from math import isfinite
+from math import ceil, floor, isfinite
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -62,12 +62,13 @@ def controller_class():
         "resolve_limits": resolver.resolve_limits, "CONF_LIMIT_ENTITY": "limit_entity",
         "asyncio": asyncio, "dataclass": dataclass, "replace": replace, "timedelta": timedelta,
         "deque": deque, "datetime": datetime, "timezone": timezone,
-        "isfinite": isfinite, "HomeAssistant": object,
+        "isfinite": isfinite, "ceil":ceil, "floor":floor, "HomeAssistant": object,
         "callback": lambda fn: fn, "_LOGGER": logging.getLogger(__name__),
         "EPS": 0.05, "PHASES": PHASES,
         "Charger": plan.Charger, "excesses": plan.excesses,
-        "plan_reductions": plan.plan_reductions,
+        "plan_reductions": plan.plan_reductions, "reduction_context": plan.reduction_context,
         "current_in_amp": amp,
+        "simulator_charger_matches": lambda *args: True,
         "CONF_CURRENT_PREFIX": "current_", "CONF_THRESHOLD_PREFIX": "max_",
         "CONF_MIN": "min_current", "CONF_MAX": "max_current",
         "CONF_SETPOINT": "setpoint", "CONF_CONTROL": "control_entity",
@@ -606,12 +607,114 @@ def test_new_overload_can_tighten_an_accepted_reduction_without_false_timeout():
     asyncio.run(run())
 
 
-def test_fractional_command_requires_new_setpoint_not_old_one():
+def test_whole_amp_command_requires_new_setpoint_not_old_one():
     controller,hass,subs,_,_,Pending=setup(1)
     controller.entry.data["simulator_entry_id"]="sim"
     sub=subs["charger_0"]
     hass.states.set("number.charger_0",16.0,{"step":.1})
-    pending=Pending("reduce",15.9,1)
+    pending=Pending("reduce",15,1)
     assert not controller._entity_acknowledged(sub,pending)
-    hass.states.set("number.charger_0",15.9)
+    hass.states.set("number.charger_0",15)
     assert controller._entity_acknowledged(sub,pending)
+
+
+def test_fast_recovery_uses_phase_headroom_and_then_four_amp_steps():
+    async def run():
+        controller, hass, subs, _, tasks, _ = setup(1, limit=60)
+        controller.entry.data.update(simulator_entry_id="test-simulator", ack_timeout=6)
+        controller._request_evaluation = lambda: None
+        sid = "charger_0"
+        subs[sid].data["max_current"] = 48
+        hass.states.set("number."+sid, 14, {"simulator_active_phases": ["l1", "l2", "l3"], "simulator_vehicle_demand_a":48})
+        for p, total in zip(PHASES, (18, 22, 30)):
+            hass.states.set("sensor."+sid+"_"+p, 14)
+            hass.states.set("sensor.installation_"+p, total)
+        controller.runtime.snapshots[sid] = {"initial_current_a":48, "stopped_by_module":False}
+        now=asyncio.get_running_loop().time()
+        controller._normal_since=now-20
+        await controller._run_once(now)
+        assert controller.pending[sid].target == 32  # L3 reaches 48 A; not 48 A on the charger!
+        await asyncio.gather(*tasks)
+        tasks.clear()
+        for p, total in zip(PHASES, (36, 40, 48)):
+            hass.states.set("sensor."+sid+"_"+p, 32)
+            hass.states.set("sensor.installation_"+p, total)
+        await controller._run_once(now+11)
+        assert controller.pending[sid].target == 36
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_linked_simulator_invalid_mapping_never_calls_physical_service():
+    async def run():
+        controller, hass, subs, _, tasks, Pending = setup(1)
+        controller.entry.data["simulator_entry_id"] = "sim"
+        sub=subs["charger_0"]
+        # The real registry matcher is tested independently and in HA.
+        g=controller._send.__func__.__globals__
+        original=g["simulator_charger_matches"]
+        g["simulator_charger_matches"]=lambda *args: False
+        try:
+            assert not await controller._issue(sub, "reduce", 12, 0)
+            with pytest.raises(ValueError, match="outside linked"):
+                await controller._send(sub, Pending("reduce", 12, 0))
+            await asyncio.gather(*tasks)
+            assert not controller.pending
+            assert all(domain in ("logbook", "persistent_notification") for domain, _, _ in hass.services.calls)
+        finally:
+            g["simulator_charger_matches"]=original
+    asyncio.run(run())
+
+
+def test_legacy_fractional_snapshot_is_released_at_whole_amp_target():
+    async def run():
+        controller, hass, subs, _, _, _ = setup(1)
+        controller.runtime.snapshots["charger_0"] = {"initial_current_a":12.3, "stopped_by_module":False}
+        hass.states.set("number.charger_0",12)
+        _, _, chargers = controller._state()
+        assert chargers[0].original == 12
+        await controller._prune_snapshots(chargers)
+        assert not controller.runtime.snapshots
+    asyncio.run(run())
+
+
+def test_custom_strategy_called_with_all_inputs_and_applied():
+    async def run():
+        controller,hass,subs,_,tasks,_=setup(2,limit=20)
+        controller._request_evaluation=lambda: None
+        async def executor(fn, *args):
+            return fn(*args)
+        hass.async_add_executor_job=executor
+        hass.states.set("sensor.installation_l1",28)
+        called=[]
+        def policy(context):
+            called.append(context)
+            return {"charger_1":6}
+        controller.reduction_policy=policy
+        await controller._run_once(5)
+        await asyncio.gather(*tasks)
+        assert len(called)==1 and len(called[0]["chargers"])==2
+        assert called[0]["phases"]["l1"]["reduce_a"]==8
+        assert controller.pending["charger_1"].target==6
+        assert next(e for e in controller.audit if e["event"]=="calculation_start")["strategy"]=="custom"
+    asyncio.run(run())
+
+
+def test_custom_strategy_invalid_or_timeout_falls_back_to_safe_plan():
+    async def run(proposal):
+        controller,hass,subs,_,tasks,_=setup(2,limit=20)
+        controller._request_evaluation=lambda: None
+        async def executor(fn,*args):
+            if proposal=="timeout":
+                await asyncio.sleep(10)
+            return fn(*args)
+        hass.async_add_executor_job=executor
+        controller.reduction_policy=lambda context: proposal
+        await controller._run_once(5)
+        await asyncio.gather(*tasks)
+        assert controller.reduction_policy is None
+        assert controller.pending
+        assert all(p.target<=16 for p in controller.pending.values())
+        assert any(e["event"]=="reduction_policy_error" for e in controller.audit)
+    for proposal in ({"charger_0":99},{"charger_0":11.3},"timeout"):
+        asyncio.run(run(proposal))

@@ -53,6 +53,7 @@ const { chromium } = require("playwright");
       const now=Date.now();
       const charger=(i)=>({
         id:"charger_"+i,name:"Parking simulé – Borne "+String(i+1).padStart(2,"0"),
+        connection:i<12?["L1","L2","L3"][i%3]:null,
         setpoint:i===2?12:16,saved_initial_current_a:i===2?16:null,
         min_current_a:6,max_current_a:32,setpoint_entity:"number.borne_"+i,
         control_entity:"select.borne_"+i,start_value:"Charging",stop_value:"Stopped",
@@ -213,7 +214,9 @@ const { chromium } = require("playwright");
     await applyCommon.click();
     await page.waitForFunction(()=>window.entries[0].limit_entity===null&&["l1","l2","l3"].every(p=>window.entries[0][p+"_threshold_a"]===61));
     const tableRow=page.locator("tr").filter({hasText:"Parking simulé – Borne 03"}).last();
+    await tableRow.getByText("Parking simulé – Borne 03 (L3)",{exact:true}).waitFor();
     const consigne=tableRow.getByRole("spinbutton");
+    assert.equal(await consigne.getAttribute("step"),"1");
     await consigne.fill("7");await tableRow.getByRole("button",{name:"Appliquer"}).click();
     await page.getByText("Consigne hors limites configurées.",{exact:true}).waitFor();
     await consigne.fill("10");await tableRow.getByRole("button",{name:"Appliquer"}).click();

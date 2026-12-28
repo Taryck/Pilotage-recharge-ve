@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from math import ceil, floor, isfinite
 from types import MappingProxyType
 from uuid import uuid4
 from homeassistant.config_entries import ConfigEntryState, ConfigSubentry
@@ -12,7 +13,7 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
-from .phase_config import simulator_outputs, validate_sources, validate_limit_entity, current_candidates, limit_candidates
+from .phase_config import simulator_outputs, simulator_charger_matches, validate_sources, validate_limit_entity, current_candidates, limit_candidates
 
 from .const import (
     CONF_CHARGER_NAME, CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX,
@@ -59,6 +60,19 @@ def _limit_entity_field(hass, defaults):
                 **({} if candidates else {"device_class": "current"})))}
 
 
+def _finite_number(value):
+    value = float(value)
+    if not isfinite(value):
+        raise vol.Invalid("Value must be finite")
+    return value
+
+
+def _valid_thresholds(values):
+    return all(isfinite(float(values[CONF_THRESHOLD_PREFIX + p]))
+               and 0.1 <= float(values[CONF_THRESHOLD_PREFIX + p]) <= 10000
+               for p in PHASES)
+
+
 def _default_tuning() -> dict:
     return {
         CONF_ACK_TIMEOUT: DEFAULT_ACK_TIMEOUT,
@@ -71,11 +85,11 @@ def _tuning_fields(defaults: dict[str, Any]) -> dict:
     """Per-installation timing controls."""
     return {
         vol.Required(CONF_ACK_TIMEOUT, default=defaults.get(CONF_ACK_TIMEOUT, DEFAULT_ACK_TIMEOUT)):
-            vol.All(vol.Coerce(float), vol.Range(min=1.0, max=120.0)),
+            vol.All(_finite_number, vol.Range(min=1.0, max=120.0)),
         vol.Required(CONF_CONTROL_INTERVAL, default=defaults.get(CONF_CONTROL_INTERVAL, DEFAULT_CONTROL_INTERVAL)):
-            vol.All(vol.Coerce(float), vol.Range(min=0.2, max=30.0)),
+            vol.All(_finite_number, vol.Range(min=0.2, max=30.0)),
         vol.Required(CONF_SETTLE_DELAY, default=defaults.get(CONF_SETTLE_DELAY, DEFAULT_SETTLE_DELAY)):
-            vol.All(vol.Coerce(float), vol.Range(min=0.0, max=30.0)),
+            vol.All(_finite_number, vol.Range(min=0.0, max=30.0)),
     }
 
 
@@ -90,9 +104,9 @@ def _charger_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
         vol.Required(CONF_START, default=d.get(CONF_START, "")): str,
         vol.Required(CONF_STOP, default=d.get(CONF_STOP, "")): str,
         vol.Required(CONF_MIN, default=d.get(CONF_MIN, 6)):
-            selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=1000, step=0.1, mode="box", unit_of_measurement="A")),
+            selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=1000, step=1, mode="box", unit_of_measurement="A")),
         vol.Required(CONF_MAX, default=d.get(CONF_MAX, 32)):
-            selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=1000, step=0.1, mode="box", unit_of_measurement="A")),
+            selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=1000, step=1, mode="box", unit_of_measurement="A")),
     }
     for phase in PHASES:
         key = f"{CONF_CURRENT_PREFIX}{phase}"
@@ -101,12 +115,14 @@ def _charger_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
 
 
 def _validate_charger(hass, data: dict[str, Any]) -> str | None:
-    if data[CONF_MIN] > data[CONF_MAX]:
+    if not all(isinstance(data[k], (int, float)) and isfinite(data[k]) for k in (CONF_MIN, CONF_MAX)) or not 0 <= ceil(data[CONF_MIN]) <= floor(data[CONF_MAX]) <= 1000:
         return "invalid_limits"
     if not data[CONF_START].strip() or not data[CONF_STOP].strip():
         return "missing_command_value"
     if data[CONF_START] == data[CONF_STOP]:
         return "same_command_values"
+    if not data[CONF_SETPOINT].startswith(("number.", "input_number.")):
+        return "invalid_limits"
     entity_id = data[CONF_CONTROL]
     if not entity_id.startswith(("select.", "input_select.", "switch.", "input_boolean.", "number.", "input_number.")):
         return "unsupported_control_domain"
@@ -132,6 +148,8 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             candidates = set(current_candidates(self.hass))
             if any(user_input.get(CONF_CURRENT_PREFIX+p) not in candidates for p in PHASES):
                 errors["base"] = "invalid_sources"
+            elif not _valid_thresholds(user_input):
+                errors["base"] = "invalid_threshold"
             elif not validate_limit_entity(self.hass, user_input.get(CONF_LIMIT_ENTITY)):
                 errors[CONF_LIMIT_ENTITY] = "invalid_limit_entity"
             else:
@@ -154,7 +172,9 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if (
             user_input.get("origin") != "charging_station_simulator"
             or not (simulator_id := user_input.get("simulator_entry_id"))
+            or not isinstance(simulator_id, str)
             or not isinstance(user_input.get("simulator_chargers"), list)
+            or not 1 <= len(user_input["simulator_chargers"]) <= 100
         ):
             return self.async_abort(reason="invalid_import")
 
@@ -177,6 +197,11 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="invalid_import")
         except (ValueError, TypeError, KeyError):
             return self.async_abort(reason="invalid_import")
+        expected_sources = simulator_outputs(self.hass, simulator_id)
+        if not expected_sources or not all(expected_sources.values()) or any(
+            config[CONF_CURRENT_PREFIX + p] != expected_sources[p] for p in PHASES
+        ):
+            return self.async_abort(reason="invalid_import")
         # Marker used to identify test configurations. Keep this in the entry
         # so that a later import can NEVER overwrite a real installation.
         config["simulator_entry_id"] = simulator_id
@@ -195,7 +220,7 @@ class EvLoadManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             seen.add(key)
             data = {k: v for k, v in charger.items() if k != "simulator_key"}
             try:
-                if _validate_charger(self.hass, data) is not None:
+                if not simulator_charger_matches(self.hass, simulator_id, key, data) or _validate_charger(self.hass, data) is not None:
                     return self.async_abort(reason="invalid_import")
             except (KeyError, ValueError, TypeError):
                 return self.async_abort(reason="invalid_import")
@@ -275,6 +300,8 @@ class EvLoadManagerOptionsFlow(config_entries.OptionsFlow):
             sources = {p: user_input[CONF_CURRENT_PREFIX + p] for p in PHASES}
             error = validate_sources(self.hass, self.config_entry, sources)
             previous = {**self.config_entry.data, **self.config_entry.options}.get(CONF_LIMIT_ENTITY)
+            if error is None and not _valid_thresholds(user_input):
+                error = "invalid_threshold"
             if error is None and not validate_limit_entity(self.hass, user_input.get(CONF_LIMIT_ENTITY), previous):
                 error = "invalid_limit_entity"
             if error is None:
@@ -308,7 +335,8 @@ class ChargerSubentryFlow(config_entries.ConfigSubentryFlow):
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         if user_input is not None:
-            error = _validate_charger(self.hass, user_input)
+            error = ("simulator_sources" if self._get_entry().data.get("simulator_entry_id")
+                     else _validate_charger(self.hass, user_input))
             if not error:
                 return self.async_create_entry(title=user_input[CONF_CHARGER_NAME], data=user_input)
             return self.async_show_form(step_id="user", data_schema=_charger_schema(user_input), errors={"base": error})
@@ -317,7 +345,9 @@ class ChargerSubentryFlow(config_entries.ConfigSubentryFlow):
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None):
         existing = self._get_reconfigure_subentry()
         if user_input is not None:
-            error = _validate_charger(self.hass, user_input)
+            simulator_id = self._get_entry().data.get("simulator_entry_id")
+            error = ("simulator_sources" if simulator_id and not simulator_charger_matches(
+                self.hass, simulator_id, existing.unique_id, user_input) else _validate_charger(self.hass, user_input))
             if not error:
                 return self.async_update_reload_and_abort(
                     self._get_entry(), existing,

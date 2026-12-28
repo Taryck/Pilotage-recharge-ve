@@ -1,0 +1,19 @@
+{# Example custom policy: cap active stations on overloaded phases at 16 A.
+   The built-in planner completes any residual overload. Adapt this file to
+   your installation; copy to /config/ev_load_manager_reduction.jinja.
+   Return only an object {charger ID: new integer amperes}.
+#}
+{%- set ns = namespace(targets=[]) -%}
+{%- for c in chargers if c.editable -%}
+  {%- set target = [c.min_a, 16] | max | int -%}
+  {%- set eligible = namespace(hot=false) -%}
+  {%- for p in c.phases -%}
+    {%- if phases[p].reduce_a > 0 and c.projected_a[p] > target -%}
+      {%- set eligible.hot = true -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if eligible.hot and target < c.setpoint_a and target <= c.max_a -%}
+    {%- set ns.targets = ns.targets + [[c.id, target]] -%}
+  {%- endif -%}
+{%- endfor -%}
+{{ dict(ns.targets) | tojson }}

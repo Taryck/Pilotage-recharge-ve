@@ -290,6 +290,29 @@ async def run(directory, port):
                 snap = await request(admin, {"type":"ev_load_manager/dashboard"},25)
                 assert [snap["result"][0][p+"_threshold_a"] for p in PHASES] == [58]*3
                 assert snap["result"][0]["fixed_limits_a"] == {p:58 for p in PHASES}
+                fractional = await request(admin, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"setpoint","target":sub.subentry_id,"value":12.3},51)
+                assert not fractional["success"]
+                # Editable administrator policy: a real file and HA reload;
+                # a custom target lower than the default must be applied.
+                policy_file=Path(hass.config.path("ev_load_manager_reduction.jinja"))
+                policy_file.write_text('{% set c=chargers[0] %}{{ dict([(c.id,7)]) | tojson if c.editable and c.setpoint_a > 7 and c.projected_a.l1 > 7 else "{}" }}')
+                await hass.services.async_call("input_number","set_value",
+                    {"entity_id":"input_number.virtual_setpoint","value":16},blocking=True)
+                hass.states.async_set("sensor.virtual_charger_l1",12,{"unit_of_measurement":"A"})
+                old_runtime=entry.runtime_data
+                assert await hass.config_entries.async_reload(entry.entry_id)
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and
+                               entry.runtime_data is not old_runtime)
+                assert entry.runtime_data.controller.reduction_policy is not None
+                hass.states.async_set("sensor.virtual_total_l1_alt",61,{"unit_of_measurement":"A"})
+                await wait_for(lambda: float(hass.states.get("input_number.virtual_setpoint").state)==7)
+                assert any(e["event"]=="calculation_start" and e.get("strategy")=="custom"
+                           for e in entry.runtime_data.controller.audit)
+                hass.states.async_set("sensor.virtual_charger_l1",7,{"unit_of_measurement":"A"})
+                hass.states.async_set("sensor.virtual_total_l1_alt",56,{"unit_of_measurement":"A"})
+                await wait_for(lambda: not entry.runtime_data.controller.pending)
+                assert entry.runtime_data.controller.reduction_policy is not None
+                print("Custom Jinja policy: loaded from /config and applied real HA command.",flush=True)
                 print("Home Assistant smoke test passed: real config flow, charger creation, admin rights, static panel, WebSocket history, manual commands, automatic overload correction, audit and options reload.")
             finally:
                 await admin.close()

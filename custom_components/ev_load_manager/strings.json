@@ -28,7 +28,8 @@
     },
     "error": {
       "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit.",
-      "invalid_sources": "Select three sensors with a current unit."
+      "invalid_sources": "Select three sensors with a current unit.",
+      "invalid_threshold": "Select a finite current limit between 0.1 and 10000 A."
     }
   },
   "options": {
@@ -56,7 +57,8 @@
       "simulator_missing": "The linked simulator outputs are not registered. Reload the simulator first.",
       "simulator_sources": "Use the three total current outputs of the linked simulator.",
       "invalid_sources": "Select valid current sensors for all three phases.",
-      "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit."
+      "invalid_limit_entity": "Select an external current-limit entity with a compatible current unit.",
+      "invalid_threshold": "Select a finite current limit between 0.1 and 10000 A."
     }
   },
   "config_subentries": {
@@ -100,7 +102,8 @@
         "same_command_values": "Start and stop must differ",
         "invalid_select_option": "Value not in select options",
         "invalid_boolean_values": "For switch or input_boolean, use on and off",
-        "unsupported_control_domain": "Unsupported charge-command entity domain."
+        "unsupported_control_domain": "Unsupported charge-command entity domain.",
+        "simulator_sources": "Synchronize simulated chargers; physical entity mappings are not allowed."
       }
     }
   },

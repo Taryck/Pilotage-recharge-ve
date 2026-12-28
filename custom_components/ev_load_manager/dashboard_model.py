@@ -49,6 +49,14 @@ def effective_limits(entry, read_current):
     return resolve_limits(data, read_current)
 
 
+def connection_label(values):
+    """Identify only measured phases; do not guess an inactive charger type."""
+    if any(values[p] is None for p in PHASES):
+        return None
+    used = [p.upper() for p in PHASES if values[p] > .3]
+    return "Tri" if len(used) == 3 else " / ".join(used) if used else None
+
+
 def capture(hass, entry, read_current, *, include_audit=True):
     """Capture a single installation; never mix rows or readings across entries."""
     runtime = entry.runtime_data
@@ -82,6 +90,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
         max_a = _finite(d.get(CONF_MAX))
         rows.append({
             "id": sub.subentry_id, "name": sub.title,
+            "connection": connection_label(values),
             "setpoint": setpoint, "saved_initial_current_a": initial,
             "min_current_a": min_a, "max_current_a": max_a,
             "setpoint_entity": d.get(CONF_SETPOINT), "control_entity": d.get(CONF_CONTROL),
@@ -190,8 +199,10 @@ async def apply_manual(hass, entry, kind, target, value, read_current):
             sub = entry.subentries.get(target)
             if sub is None or sub.subentry_type != SUBENTRY_TYPE_CHARGER:
                 raise CommandError("not_found", "Unknown charger")
-            if not float(sub.data[CONF_MIN]) <= value <= float(sub.data[CONF_MAX]):
+            if not float(value).is_integer() or not float(sub.data[CONF_MIN]) <= value <= float(sub.data[CONF_MAX]):
                 raise CommandError("invalid_setpoint", "Setpoint outside configured bounds")
+            if not controller._valid_simulated_mapping(sub):
+                raise CommandError("unavailable", "Simulated charger mapping is invalid; synchronize the simulator again")
             if sub.subentry_id in controller.pending:
                 raise CommandError("pending", "Command already pending")
             old = read_current(hass, sub.data[CONF_SETPOINT])

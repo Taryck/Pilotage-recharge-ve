@@ -44,7 +44,7 @@ def connect(controller, hass, stations, parking, sparse=False):
                         "simulator_active_phases": list(c.active_phases),
                         "simulator_vehicle_demand_a": c.vehicle_demand,
                         "simulator_expected_draw_a": c.expected_draw,
-                        "simulator_session_state": c.state, "step": .1}}
+                        "simulator_session_state": c.state, "step": 1}}
                 return None
         hass.data = {"charging_station_simulator_live_readers": {"paired-test": Reader()}}
 
@@ -53,7 +53,7 @@ def connect(controller, hass, stations, parking, sparse=False):
             hass.states.set("number."+sid,c.setpoint,{"simulator_active_phases":list(c.active_phases),
                             "simulator_vehicle_demand_a":c.vehicle_demand,
                             "simulator_expected_draw_a": c.expected_draw, "simulator_session_state": c.state,
-                            "step": 0.1, "unit_of_measurement":"A"})
+                            "step": 1, "unit_of_measurement":"A"})
             hass.states.set("select."+sid,"Charging" if c.state=="charging" else "Stopped")
             for phase,value in c.current().items():
                 if not sparse:
@@ -121,12 +121,12 @@ def test_paired_20_chargers_stable_after_perturbations(seed, sparse):
         assert any(e["event"]=="overload" for e in events)
         assert any(e["event"]=="overload_cleared" for e in events)
         assert any(e["event"]=="command" and e["action"]=="restore" for e in events)
-        # With mono priority the stopped triphasées may legitimately have no
-        # minimum-current headroom on all three phases. The separate restart
-        # and completion tests must demonstrate recovery with capacity.
+        # Whole-amp commands, conservative nominal forecasts and negative
+        # measurement jitter can leave a small absolute margin. Check sustained
+        # utilization alongside absence of trips and recovery after completion.
         averages = {phase: sum(totals[phase] for _, totals in recorded[-100:]) / 100 for phase in PHASES}
         for phase, average in averages.items():
-            assert 59 <= average < 60, (seed, phase, average)
+            assert 58 <= average < 60, (seed, phase, average)
         recovery=[e for e in events if e["event"]=="command" and e["action"] in ("start","restore","prepare_restart")]
         print(f"seed {seed}: {len(calls)} accepted changes, {len(recovery)} recovery actions, "
               f"phase means={ {p:round(a,2) for p,a in averages.items()} }, peak stable={max(max(t.values()) for _,t in recorded[-100:]):.2f} A")

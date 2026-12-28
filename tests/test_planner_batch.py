@@ -131,10 +131,75 @@ def test_soft_margin_does_not_make_unnecessary_stop_at_minimum():
     assert plan.remaining["l1"] == 1
 
 
-def test_triphasic_shed_before_larger_mono_at_fractional_precision():
-    from dataclasses import replace
-    stations = [charger("mono", 32), replace(charger("tri",16,mode="tri"),step=.1)]
+def test_single_phase_overload_does_not_starve_triphasic_charger():
+    stations = [charger("mono", 32), charger("tri",16,mode="tri")]
     plan = planner.plan_reductions(totals(l1=64,l2=30,l3=30),
                                    limits(l1=59.5,l2=60,l3=60),stations)
-    assert plan.targets == {"tri":11.5}
+    assert plan.targets == {"mono":27}
     assert not any(plan.remaining.values())
+
+
+def test_reduce_highest_before_considering_multiphase_advantage():
+    stations = [charger("mono", 26), charger("tri", 25, mode="tri")]
+    plan = planner.plan_reductions(totals(l1=51,l2=25,l3=25), limits(l1=50,l2=24,l3=24), stations)
+    assert plan.targets == {"mono":25,"tri":24}
+
+
+def test_fractional_legacy_authorization_and_measurements_emit_integer_targets():
+    stations = [charger("mono", 12.1, current=12.3)]
+    plan = planner.plan_reductions(totals(l1=20.1), limits(l1=20), stations)
+    assert plan.targets == {"mono":12}
+    assert all(float(v).is_integer() for v in plan.targets.values())
+
+
+def test_equal_currents_prefer_mono_when_only_one_phase_needs_correction():
+    stations = [charger("tri", 20, mode="tri"), charger("mono",20)]
+    plan = planner.plan_reductions(totals(l1=40,l2=20,l3=20),
+                                   limits(l1=39,l2=30,l3=30),stations)
+    assert plan.targets == {"mono":19}
+
+
+def test_equal_currents_prefer_tri_when_multiple_phases_need_correction():
+    stations = [charger("tri",20,mode="tri"),charger("mono",20)]
+    plan = planner.plan_reductions(totals(l1=40,l2=20,l3=20),
+                                   limits(l1=39,l2=19,l3=19),stations)
+    assert plan.targets == {"tri":19}
+
+
+def test_custom_plan_is_extended_to_cover_residual():
+    stations = [charger("a",16),charger("b",16)]
+    plan = planner.plan_reductions(totals(l1=32),limits(l1=24),
+                                   stations,proposal={"b":12})
+    assert plan.targets == {"a":12,"b":12}
+    assert not any(plan.remaining.values())
+
+
+def test_custom_plan_is_atomic_and_cannot_override_safety():
+    import pytest
+    stations = [charger("a",16),charger("b",16)]
+    for proposal in ({"a":12,"unknown":6},{"a":True},{"a":12.3},
+                     {"a":5},{"a":17},{"a":12,"b":8}):
+        with pytest.raises(ValueError):
+            planner.plan_reductions(totals(l1=32),limits(l1=24),stations,
+                    proposal=proposal,unavailable_ids=frozenset({"b"}))
+
+
+def test_context_exposes_all_chargers_actual_and_forecast_and_phase_budgets():
+    from dataclasses import replace
+    a = charger("a", 16, original=24,mode="tri")
+    b = replace(charger("b",0),active=False)
+    context = planner.reduction_context(totals=totals(l1=65,l2=50,l3=40),
+        projected_totals=totals(l1=61,l2=46,l3=36), limits=limits(l1=60,l2=60,l3=60),
+        planning_limits=limits(l1=59.3,l2=60,l3=60),
+        chargers=[a,b],projected=[replace(a,currents=dict.fromkeys(planner.PHASES,12)),b],
+        unavailable_ids={"a"}, names={"a":"Alpha","b":"Beta"},
+        installation={"id":"demo"}, pending={"a":{"action":"reduce","target":12}})
+    assert context["api_version"]==1
+    assert context["phases"]["l1"]["measured_a"]==65
+    assert abs(context["phases"]["l1"]["reduce_a"]-1.7)<1e-6
+    assert context["phases"]["l2"]["available_a"]==14
+    assert context["chargers"][0]["memorized_a"]==24
+    assert context["chargers"][0]["currents_a"]["l1"]==16
+    assert context["chargers"][0]["projected_a"]["l1"]==12
+    assert context["chargers"][0]["pending"]["target"]==12
+    assert not any(c["editable"] for c in context["chargers"])

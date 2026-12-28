@@ -25,7 +25,6 @@ class Charger:
     maximum: float
     original: float | None = None
     active: bool = True
-    step: float = 1.0
 
     def phases(self) -> tuple[str, ...]:
         """Phases where this charger demonstrably draws current."""
@@ -84,17 +83,17 @@ def decide(totals: Mapping[str, float | None],
         possible = [c for c in chargers if c.active and c.setpoint is not None
                     and c.setpoint - c.minimum >= 1 - EPS
                     and c.largest_draw(hot) > EPS]
-        possible.sort(key=lambda c: (-len(c.phases()), -c.largest_draw(hot), c.identifier))
+        possible.sort(key=lambda c: (-c.largest_draw(hot), -len(hot.intersection(c.phases())), len(c.phases()), c.identifier))
         if possible:
             c = possible[0]
             return Decision("reduce", c.identifier,
-                            round(c.setpoint - 1, 3),
+                            max(ceil(c.minimum), ceil(c.setpoint) - 1),
                             "Exceeded " + ", ".join(sorted(hot)))
         # Current below minimum cannot be used as a control setting.
         # Stop a still-drawing charger only after all reducible candidates
         # on the overloaded phase have reached their minimum.
         stoppable = [c for c in chargers if c.active and c.largest_draw(hot) > EPS]
-        stoppable.sort(key=lambda c: (-len(c.phases()), -c.largest_draw(hot), c.identifier))
+        stoppable.sort(key=lambda c: (-len(hot.intersection(c.phases())), -c.largest_draw(hot), c.identifier))
         if stoppable:
             return Decision("stop", stoppable[0].identifier,
                             reason="Exceeded threshold at charger minimum")
@@ -111,13 +110,13 @@ def decide(totals: Mapping[str, float | None],
         float(limits[p]) - float(totals[p]) >= recovery_margin - EPS
         for p in c.phases())]
     eligible.sort(key=lambda c: (
-        len(c.phases()), sum(c.currents[p] or 0 for p in PHASES),
+        c.setpoint, -len(c.phases()),
         -(c.original - c.setpoint), c.identifier,
     ))
     if eligible:
         c = eligible[0]
         return Decision("restore", c.identifier,
-                        min(c.maximum, c.original, round(c.setpoint + 1, 3)),
+                        min(floor(c.maximum), floor(c.original), floor(c.setpoint) + 1),
                         "Recovery headroom")
     return Decision("idle", reason="No adjustment needed")
 
@@ -141,14 +140,16 @@ def plan_reductions(
     unavailable_ids: frozenset[str] = frozenset(),
     allow_stops: bool = False,
     stop_reserve: Mapping[str, float] | None = None,
+    proposal: Mapping[str, int] | None = None,
 ) -> ReductionPlan:
     """Compute the *whole* shedding plan before sending any HA service call.
 
-    Prefer multiphase chargers (three before one) that can relieve a hot
-    phase. Within that group rank by highest PROJECTED current, then prefer
-    the charger closest to the ORIGINAL setpoint. Use its current setpoint
-    as original when no snapshot exists. Lower one virtual amp, recompute the
-    entire ranking and repeat, then return aggregate final setpoints.
+    Equalize by reducing the largest projected draw first, one whole amp at
+    a time. At equality prefer the charger that relieves most overloaded
+    phases; if equally effective prefer the mono charger, to preserve spare
+    capacity on the other phases. Original authorization breaks further ties.
+    An optional validated proposal is applied first; the standard planner
+    completes any residual overload before commands are sent.
 
     Only current actually capped by the new authorization is counted as a gain.
     The caller may supply conservative forecast currents during a ramp.
@@ -178,6 +179,36 @@ def plan_reductions(
     targets: dict[str, float] = {}
     steps: list[tuple[str, str, float, float]] = []
     stops = []
+    def apply(sid, target, hot):
+        before = projected[sid]
+        projected[sid] = target
+        targets[sid] = target
+        for p in PHASES:
+            draw = draws[sid][p]
+            new_draw = min(draw, target)
+            remaining[p] = max(0.0, remaining[p] - (draw - new_draw))
+            draws[sid][p] = new_draw
+        steps.append((sid, ",".join(sorted(hot)), before, target))
+
+    # A user policy can propose lower authorizations but never bypass minimum,
+    # availability, overload correction, or the controller's command layer.
+    # Validate the WHOLE returned mapping before applying any proposal.
+    if proposal is not None:
+        if not isinstance(proposal, Mapping) or len(proposal) > len(chargers):
+            raise ValueError("Policy must return a mapping of charger IDs to integer amperes")
+        by_id = {c.identifier: c for c in chargers}
+        hot = {p for p, v in remaining.items() if v > EPS}
+        for sid, target in proposal.items():
+            c = by_id.get(sid)
+            if (c is None or sid in unavailable_ids or sid not in projected
+                    or type(target) is not int
+                    or not ceil(c.minimum) <= target <= floor(c.maximum)
+                    or target >= projected[sid]
+                    or not any(draws[sid][p] > target + EPS for p in hot)):
+                raise ValueError("Policy contains an ineligible charger or invalid reduction")
+        for sid, target in proposal.items():
+            apply(sid, target, hot)
+
     while any(v > EPS for v in remaining.values()):
         hot = {p for p, v in remaining.items() if v > EPS}
         eligible = []
@@ -185,46 +216,29 @@ def plan_reductions(
             if c.identifier in unavailable_ids or c.identifier not in projected:
                 continue
             here = projected[c.identifier]
-            if here <= c.minimum + EPS:
+            if here <= ceil(c.minimum) + EPS:
                 continue
             # A lower authorization does not free current that is not drawn.
             # Skip chargers whose minimum cannot free any on the hot phases.
             draw = max((draws[c.identifier][p] for p in hot), default=0.0)
-            if draw <= c.minimum + EPS:
+            if draw <= ceil(c.minimum) + EPS:
                 continue
             distance = max(0.0, (c.original if c.original is not None else c.setpoint) - here)
-            eligible.append((-len(c.phases()), -draw, distance, c.identifier, c))
+            coverage = sum(draws[c.identifier][p] > ceil(c.minimum) + EPS for p in hot)
+            eligible.append((-draw, -coverage, len(c.phases()), distance, c.identifier, c))
         if not eligible:
             break
-        eligible.sort(key=lambda item: item[:4])
-        selected = eligible[0][4]
+        eligible.sort(key=lambda item: item[:5])
+        selected = eligible[0][5]
         sid = selected.identifier
         before = projected[sid]
         # Skip useless steps above the actual (or forecast) draw; the next
         # whole-amp target must actually cap at least one hot phase.
         highest = max(draws[sid][p] for p in hot)
-        after = round(max(selected.minimum, min(before - 1, highest - 1)), 3)
-        # Keep whole-amp service targets whenever the source uses whole amps.
-        if selected.step < 1:
-            # Fine-grained simulator/number controls can trim the final
-            # fraction instead of discarding a whole amp.
-            step = selected.step
-            need = max(remaining[p] for p in hot if draws[sid][p] > selected.minimum + EPS)
-            wanted = min(before - step, highest - max(step, min(1.0, need)))
-            after = round(max(selected.minimum, selected.minimum +
-                              floor((wanted - selected.minimum) / step + EPS) * step), 3)
-        elif float(before).is_integer() and float(selected.minimum).is_integer():
-            # The next integer below a fractional measurement is sufficient.
-            # Flooring (highest - 1) unnecessarily discarded almost 1 A.
-            after = max(selected.minimum, min(before - 1, float(ceil(highest) - 1)))
-        projected[sid] = after
-        targets[sid] = after
-        for p in PHASES:
-            draw = draws[sid][p]
-            new_draw = min(draw, after)
-            remaining[p] = max(0.0, remaining[p] - (draw - new_draw))
-            draws[sid][p] = new_draw
-        steps.append((sid, ",".join(sorted(hot)), before, after))
+        # Every authorization is an integer; use the highest integer
+        # strictly below the measured draw and the previous authorization.
+        after = max(ceil(selected.minimum), min(ceil(before) - 1, ceil(highest) - 1))
+        apply(sid, after, hot)
 
     # Include necessary stops in the SAME plan, rather than reporting a
     # residual and waiting for every reduction to time out. Do not stop a
@@ -236,7 +250,7 @@ def plan_reductions(
         while any(v > stop_reserve.get(p, 0) + EPS for p,v in remaining.items()):
             hot = {p for p, v in remaining.items() if v > stop_reserve.get(p, 0) + EPS}
             candidates = [
-                (len(c.phases()), max(draws[c.identifier][p] for p in hot), c.identifier)
+                (sum(draws[c.identifier][p] > EPS for p in hot), max(draws[c.identifier][p] for p in hot), c.identifier)
                 for c in chargers if c.identifier in draws
                 and c.identifier not in unavailable_ids and c.identifier not in stops
                 and max(draws[c.identifier][p] for p in hot) > EPS
@@ -251,3 +265,32 @@ def plan_reductions(
             for p in PHASES:
                 remaining[p] = max(0.0, remaining[p] - draws[sid][p])
     return ReductionPlan(targets, tuple(steps), remaining, tuple(stops))
+
+
+def reduction_context(*, totals, projected_totals, limits, planning_limits,
+                      chargers, projected, unavailable_ids, names, installation, pending):
+    """Versioned, JSON-compatible policy API; no Home Assistant objects.
+
+    Positive surplus/availability is always relative to the operating target.
+    Hard limits are separately exposed. Forecasts include pending reductions.
+    All chargers are present, including inactive/unavailable/blocked ones.
+    """
+    forecast = {c.identifier: c for c in projected}
+    phases = {}
+    for p in PHASES:
+        measured, expected, limit, target = totals[p], projected_totals[p], limits[p], planning_limits[p]
+        phases[p] = {"measured_a": measured, "projected_a": expected, "limit_a": limit,
+                     "target_a": target, "reduce_a": max(0, expected-target),
+                     "available_a": max(0, target-expected)}
+    return {"api_version": 1, "installation": dict(installation), "phases": phases,
+            "chargers": [
+                {"id": c.identifier, "name": names[c.identifier],
+                 "currents_a": dict(c.currents), "projected_a": dict(forecast[c.identifier].currents),
+                 "phases": list(forecast[c.identifier].phases()),
+                 "setpoint_a": c.setpoint, "memorized_a": c.original,
+                 "min_a": c.minimum, "max_a": c.maximum, "active": c.active,
+                 "pending": pending.get(c.identifier),
+                 "editable": (c.active and c.setpoint is not None
+                              and all(v is not None for v in c.currents.values())
+                              and c.identifier not in unavailable_ids)}
+                for c in chargers]}

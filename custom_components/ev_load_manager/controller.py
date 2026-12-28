@@ -9,7 +9,7 @@ from collections import deque
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 import logging
-from math import isfinite
+from math import ceil, floor, isfinite
 from datetime import timedelta
 
 from homeassistant.core import HomeAssistant, callback
@@ -23,8 +23,9 @@ from .const import (
     DEFAULT_ACK_TIMEOUT, DEFAULT_CONTROL_INTERVAL, DEFAULT_SETTLE_DELAY,
 )
 from .limits import resolve_limits
-from .planner import Charger, excesses, plan_reductions
+from .planner import Charger, excesses, plan_reductions, reduction_context
 from .sensor import current_in_amp
+from .phase_config import simulator_charger_matches
 
 _LOGGER = logging.getLogger(__name__)
 EPS = 0.05
@@ -33,8 +34,9 @@ RECOVERY_STABLE_SECONDS = 15.0
 RECOVERY_INTERVAL_SECONDS = 10.0
 RECOVERY_HEADROOM_A = 0.7
 SIMULATION_RESERVE_A = 0.7
-RECOVERY_MAX_STEP_A = 4.0
-SIMULATOR_NOISE_A = 0.25
+RECOVERY_MAX_STEP_A = 4
+RECOVERY_FAST_FRACTION = 0.8
+SIMULATOR_NOISE_A = 0.35
 OVERLOAD_REMINDER_SECONDS = 30.0
 PHYSICAL_MAX_WAIT_SECONDS = 90.0
 
@@ -99,6 +101,9 @@ class LoadController:
         self._sequence = 0
         self._command_sequence = 0
         self._limit_unavailable = False
+        self._invalid_simulator_mappings = set()
+        self.reduction_policy = None
+        self._policy_error = False
 
     def _options(self) -> dict:
         return {**self.entry.data, **self.entry.options, **self.manual_limits}
@@ -270,19 +275,14 @@ class LoadController:
             control = self.hass.states.get(d[CONF_CONTROL])
             active = control is not None and control.state == d[CONF_START]
             low, high = float(d[CONF_MIN]), float(d[CONF_MAX])
-            if not 0 <= low <= high or not all(isfinite(x) for x in (low, high)):
+            if not all(isfinite(x) for x in (low, high)) or not 0 <= ceil(low) <= floor(high) <= 1000:
                 raise ValueError(f"Invalid current limits for charger {sub.title}")
             snapshot = self.runtime.snapshots.get(sub.subentry_id, {})
-            # Honor fine setpoint granularity advertised by the linked
-            # simulator; real hardware retains its existing 1 A control.
-            step = self._sim_attributes(sub).get("step", 1.0)
-            if not isinstance(step, (int, float)) or not isfinite(step) or not 0.1 <= step <= 1:
-                step = 1.0
             chargers.append(Charger(
                 identifier=sub.subentry_id,
                 currents=currents, setpoint=_number(self.hass, d[CONF_SETPOINT]),
-                minimum=low, maximum=high, original=snapshot.get("initial_current_a"),
-                active=active, step=step,
+                minimum=ceil(low), maximum=floor(high), original=(floor(snapshot["initial_current_a"]) if snapshot.get("initial_current_a") is not None else None),
+                active=active,
             ))
         return totals, limits, chargers
 
@@ -290,9 +290,7 @@ class LoadController:
         d = sub.data
         if pending.action in ("reduce", "restore", "prepare_restart"):
             value = _number(self.hass, d[CONF_SETPOINT])
-            step = self._sim_attributes(sub).get("step", 1.0)
-            tolerance = min(0.1, step / 4) if isinstance(step, (int, float)) and 0.1 <= step <= 1 else 0.1
-            return value is not None and abs(value - float(pending.target)) <= tolerance
+            return value is not None and abs(value - float(pending.target)) <= 0.1
         state = self.hass.states.get(d[CONF_CONTROL])
         if state is None:
             return False
@@ -328,15 +326,22 @@ class LoadController:
         return {"action": pending.action, "target": pending.target, "before_a": before,
                 "delta_a": delta, "command_id": pending.command_id}
 
+    def _valid_simulated_mapping(self, sub):
+        simulator_id = self.entry.data.get("simulator_entry_id")
+        return not simulator_id or simulator_charger_matches(
+            self.hass, simulator_id, getattr(sub, "unique_id", None), sub.data)
+
     async def _send(self, sub, pending: Pending) -> None:
         """Send one service call; do not wait for acknowledgement here."""
         d = sub.data
+        if not self._valid_simulated_mapping(sub):
+            raise ValueError("Refusing command outside linked simulated charger")
         if pending.action in ("reduce", "restore", "prepare_restart"):
             entity_id = d[CONF_SETPOINT]
             if entity_id.split(".", 1)[0] not in ("number", "input_number"):
                 raise ValueError(f"Unsupported setpoint entity: {entity_id}")
             low, high = float(d[CONF_MIN]), float(d[CONF_MAX])
-            if not low - EPS <= float(pending.target) <= high + EPS:
+            if not float(pending.target).is_integer() or not low <= float(pending.target) <= high:
                 raise ValueError(f"Setpoint outside bounds for {sub.title}")
             service = "set_value"
             params = {"entity_id": entity_id, "value": pending.target}
@@ -353,7 +358,10 @@ class LoadController:
                 params = {"entity_id": entity_id}
             elif domain in ("number", "input_number"):
                 service = "set_value"
-                params = {"entity_id": entity_id, "value": float(pending.target)}
+                value = float(pending.target)
+                if not isfinite(value):
+                    raise ValueError("Non-finite control value")
+                params = {"entity_id": entity_id, "value": value}
             else:
                 raise ValueError(f"Unsupported command entity: {entity_id}")
         domain = entity_id.split(".", 1)[0]
@@ -383,6 +391,12 @@ class LoadController:
     async def _issue(self, sub, action: str, target: float | str, now: float):
         if sub.subentry_id in self.pending:
             return False
+        if not self._valid_simulated_mapping(sub):
+            if sub.subentry_id not in self._invalid_simulator_mappings:
+                self._invalid_simulator_mappings.add(sub.subentry_id)
+                await self._notify_error("Simulated charger mapping is invalid; synchronize the simulator again.")
+            return False
+        self._invalid_simulator_mappings.discard(sub.subentry_id)
         source = _number(self.hass, sub.data[CONF_SETPOINT])
         before = self._measured(sub) if action in ("reduce", "stop") else None
         self._command_sequence += 1
@@ -407,7 +421,7 @@ class LoadController:
     def _physical_progress(self, sub, pending: Pending, now: float) -> None:
         """A large reduction needs time; retain it while real current falls.
 
-        A change of at least 0.5 A beats the 0.2 A random noise expected on
+        A change of at least 0.5 A beats the 0.4 A peak-to-peak random noise on
         each phase in the test simulator. This refreshes the inactivity timer,
         not the absolute deadline; measured current must reach the requested
         ceiling before the action is acknowledged.
@@ -498,6 +512,7 @@ class LoadController:
                 )
 
     async def _prune_snapshots(self, chargers):
+        subs = {s.subentry_id: s for s in self._subs()}
         changed = False
         for charger in chargers:
             sid = charger.identifier
@@ -509,7 +524,7 @@ class LoadController:
             no_draw = all(value is not None and abs(value) <= EPS
                           for value in charger.currents.values())
             if (charger.active and no_draw and sid not in self.pending
-                    and not any(self._forecast(charger, next(s for s in self._subs() if s.subentry_id == sid)).values())
+                    and not any(self._forecast(charger, subs[sid]).values())
                     and asyncio.get_running_loop().time() >=
                     self.startup_grace_until.get(sid, 0)):
                 self.pending.pop(sid, None)
@@ -518,7 +533,7 @@ class LoadController:
                 continue
             if sid in self.pending:
                 continue
-            sub = next(s for s in self._subs() if s.subentry_id == sid)
+            sub = subs[sid]
             # A fully charged EV is not a suspended session, even if an old
             # load-shedding snapshot still says "stopped_by_module".
             if self._sim_attributes(sub).get("simulator_session_state") == "complete":
@@ -531,7 +546,7 @@ class LoadController:
             elif (charger.active and charger.setpoint is not None
                   and not snap.get("stopped_by_module")
                   and abs(charger.setpoint - min(
-                      float(snap["initial_current_a"]), charger.maximum
+                      floor(snap["initial_current_a"]), charger.maximum
                   )) <= EPS):
                 self.runtime.snapshots.pop(sid, None)
                 changed = True
@@ -657,7 +672,7 @@ class LoadController:
         simulation = bool(self.entry.data.get("simulator_entry_id"))
         # At exactly the hard limit, meter noise can repeatedly cross it while
         # every active station is already at its minimum. Shed enough to return
-        # to a safe nominal target; then reallocate to the preferred mono EVs.
+        # to a safe nominal target; then reallocate to the waiting EVs.
         # An isolated fluctuation around a *lower* nominal target is not a
         # reason to reset recovery of otherwise independent, free phases.
         at_limit = {p for p in hot if simulation and
@@ -681,9 +696,41 @@ class LoadController:
             reserve = SIMULATION_RESERVE_A if self.entry.data.get("simulator_entry_id") else 0.0
             planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot | at_limit else limits[p]
                                for p in PHASES}
-            plan = plan_reductions(projected_totals, planning_limits, projected,
-                                   unavailable_ids=blocked | invalid_ids, allow_stops=True,
-                                   stop_reserve={p: 0.0 for p in PHASES})
+            # Optional policy only supplies proposed reductions. It cannot
+            # call HA services, change bounds or suppress the safe fallback.
+            kwargs = {"unavailable_ids": blocked | invalid_ids, "allow_stops": True,
+                      "stop_reserve": {p: 0.0 for p in PHASES}}
+            proposal = None
+            if self.reduction_policy is not None:
+                context = reduction_context(
+                    totals=totals, projected_totals=projected_totals, limits=limits,
+                    planning_limits=planning_limits, chargers=chargers, projected=projected,
+                    unavailable_ids=blocked | invalid_ids,
+                    names={sid: sub.title for sid, sub in subs.items()},
+                    installation={"id": self.entry.entry_id,
+                                  "name": getattr(self.entry, "title", ""),
+                                  "simulated": simulation},
+                    pending={sid: {"action": value.action, "target": value.target}
+                             for sid, value in self.pending.items()})
+                try:
+                    proposal = await asyncio.wait_for(
+                        self.hass.async_add_executor_job(self.reduction_policy, context), timeout=0.25)
+                    plan = plan_reductions(projected_totals, planning_limits, projected,
+                                           proposal=proposal, **kwargs)
+                    self._policy_error = False
+                except Exception:
+                    if not self._policy_error:
+                        self._record("reduction_policy_error",
+                                     message="Custom policy failed; using balanced strategy")
+                        _LOGGER.warning("Custom reduction policy refused; using built-in strategy",
+                                        exc_info=True)
+                    self._policy_error = True
+                    # Disable until reload, including after timeout: do not
+                    # enqueue more executor jobs from a faulty template.
+                    self.reduction_policy = None
+                    proposal = None
+            if proposal is None:
+                plan = plan_reductions(projected_totals, planning_limits, projected, **kwargs)
             targets = dict(plan.targets)
             actions = []
             by_id = {c.identifier: c for c in chargers}
@@ -698,7 +745,8 @@ class LoadController:
                 if not hot and projected_hot:
                     self._record("anticipated_overload", total=projected_totals,
                                  limits=limits, excess=projected_over)
-                self._record("calculation_start", excess=projected_over, chargers=len(chargers))
+                self._record("calculation_start", excess=projected_over, chargers=len(chargers),
+                             strategy="custom" if proposal is not None else "balanced")
                 for position, (sid, phase_names, before, after) in enumerate(plan.steps, 1):
                     self._record("calculation_step", step=position,
                                  charger=subs[sid].title, phases=phase_names.split(","),
@@ -759,11 +807,11 @@ class LoadController:
             for p in c.phases():
                 margin[p] -= max(0, c.setpoint - (c.currents[p] or 0))
 
-        # Build a recovery round: mono before tri, restart before restoration
-        # within the same connection type. Independent phases may progress in
+        # Build a recovery round: restart before restoration, then lowest
+        # authorized currents first (mono-phase when tied). Independent phases may progress in
         # parallel, but no phase receives more than one upward command per
-        # 10-second round. Large holes left by completed cars are filled in
-        # at most 4 A increments; the last usable amp is still recovered.
+        # 10-second round. Large holes left by completed cars are filled to
+        # 80% of the phase limit; fine adjustment is at most +4 A per round.
         candidates = []
         for c in ready:
             sid = c.identifier
@@ -783,7 +831,7 @@ class LoadController:
                 if not all(margin[p] + 1e-6 >= c.minimum + RECOVERY_HEADROOM_A for p in used):
                     continue
                 action, target = ("prepare_restart", c.minimum) if abs(c.setpoint - c.minimum) > EPS else ("start", sub.data[CONF_START])
-                candidates.append((len(used), 0, 0, sid, used, action, target, c.minimum))
+                candidates.append((0, c.minimum, -len(used), sid, used, action, target, c.minimum))
                 continue
 
             if c.original is None or c.setpoint + EPS >= min(c.original, c.maximum):
@@ -793,29 +841,27 @@ class LoadController:
                 continue
             # Do not reserve a nonexistent extra draw above a known VE demand.
             # Below demand, the setpoint delta is a conservative upper bound
-            # even during taper. Respect the advertised control increments.
+            # even during taper. Every commanded increment is an integer ampere.
             demand = attrs.get("simulator_vehicle_demand_a")
             if not isinstance(demand, (int, float)) or not isfinite(demand):
                 demand = c.maximum
-            ceiling = min(c.original, c.maximum, c.setpoint + RECOVERY_MAX_STEP_A)
-            spare = min(margin[p] - RECOVERY_HEADROOM_A for p in used)
-            if spare < -EPS:
+            # Fill large holes immediately up to 80% of each phase limit,
+            # then use at most +4 A per 10 s recovery round. The margins
+            # already include committed ramp-up on other stations.
+            fast = min(margin[p] - (1 - RECOVERY_FAST_FRACTION) * limits[p] for p in used)
+            increment = max(RECOVERY_MAX_STEP_A, floor(fast + 1e-6))
+            ceiling = min(floor(c.original), floor(c.maximum), floor(c.setpoint) + increment)
+            headroom = min(margin[p] - RECOVERY_HEADROOM_A for p in used)
+            if headroom < -EPS:
                 continue
-            headroom = max(0.0, spare)
-            physical_limit = min(c.setpoint, demand) + headroom
-            if physical_limit + 1e-6 >= demand:
-                target = ceiling
-            else:
-                # Respect the configured setpoint granularity; small residual
-                # capacity becomes usable when the station supports 0.1 A.
-                target = min(ceiling, c.setpoint + max(0, int((headroom + 1e-6) / c.step)) * c.step)
-            target = round(target, 3)
+            physical_limit = min(c.setpoint, demand) + max(0.0, headroom)
+            target = ceiling if physical_limit + 1e-6 >= demand else min(ceiling, floor(physical_limit + 1e-6))
             if target - c.setpoint <= EPS:
                 continue
             gain = max(0.0, min(target, demand) - min(c.setpoint, demand))
             if not all(margin[p] + 1e-6 >= gain + RECOVERY_HEADROOM_A for p in used):
                 continue
-            candidates.append((len(used), 1, -gain, sid, used, "restore", target, gain))
+            candidates.append((1, c.setpoint, len(used), sid, used, "restore", target, gain))
 
         claimed = set()
         for _, _, _, sid, used, action, target, gain in sorted(candidates, key=lambda item: item[:4]):
