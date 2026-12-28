@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.6 : priorité monophasée, utilisation de la capacité et reprise après fin de recharge.**
+**Version 0.5.7 : régulation du parking simulé indépendante de la fréquence de publication des capteurs HA.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,22 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Version 0.5.7 — Télémétrie allégée
+
+- Avec **Charging Station Simulator 0.4.5**, le gestionnaire lit les mesures
+  du parking simulé en mémoire et reçoit son signal interne de mise à jour
+  toutes les 0,5 s. La cadence des publications des capteurs HA (par défaut
+  30 s ou à réception de la mesure de la source réelle) n'affecte donc pas
+  la régulation, la confirmation physique des commandes ou le dashboard.
+- Cette lecture est strictement limitée au parking importé et aux entités
+  de ce parking. Les installations physiques et les anciens simulateurs
+  continuent à utiliser les entités HA.
+- Le journal reste dans le dashboard, le diagnostic et le Logbook.
+  Les attributs volumineux et volatils du capteur d'état d'installation
+  (journal répliqué et commandes en attente) et les duplications de
+  mesures par borne sont exclus de Recorder, sans effacer l'historique
+  existant.
 
 ## Version 0.5.6 — Optimisation de la capacité
 

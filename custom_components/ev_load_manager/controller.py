@@ -14,6 +14,7 @@ from datetime import timedelta
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX, CONF_MIN, CONF_SETPOINT,
@@ -121,6 +122,12 @@ class LoadController:
             self.remove_callbacks.append(
                 async_track_state_change_event(self.hass, ids, self._changed)
             )
+        # In-process signal, not a HA bus/state event: no Recorder traffic.
+        simulator_id = self.entry.data.get("simulator_entry_id")
+        if simulator_id:
+            self.remove_callbacks.append(async_dispatcher_connect(
+                self.hass, f"charging_station_simulator_{simulator_id}_updated_live",
+                self._live_changed))
         self.remove_callbacks.append(
             async_track_time_interval(
                 self.hass, self._periodic,
@@ -148,6 +155,10 @@ class LoadController:
 
     @callback
     def _changed(self, event) -> None:
+        self._request_evaluation()
+
+    @callback
+    def _live_changed(self):
         self._request_evaluation()
 
     @callback
@@ -232,7 +243,7 @@ class LoadController:
             "initial_current_a": setpoint,
             "initial_command": state.state if state else None,
             "initial_phase_currents_a": {
-                p: current_in_amp(self.hass, sub.data.get(f"{CONF_CURRENT_PREFIX}{p}"))
+                p: self._read_current(sub.data.get(f"{CONF_CURRENT_PREFIX}{p}"))
                 if sub.data.get(f"{CONF_CURRENT_PREFIX}{p}") else 0.0
                 for p in PHASES
             },
@@ -245,7 +256,7 @@ class LoadController:
     def _state(self):
         data = self._options()
         totals = {
-            p: current_in_amp(self.hass, data[f"{CONF_CURRENT_PREFIX}{p}"])
+            p: self._read_current(data[f"{CONF_CURRENT_PREFIX}{p}"])
             for p in PHASES
         }
         limits = resolve_limits(data, lambda entity: current_in_amp(self.hass, entity))
@@ -255,7 +266,7 @@ class LoadController:
             currents = {}
             for p in PHASES:
                 entity_id = d.get(f"{CONF_CURRENT_PREFIX}{p}")
-                currents[p] = current_in_amp(self.hass, entity_id) if entity_id else 0.0
+                currents[p] = self._read_current(entity_id) if entity_id else 0.0
             control = self.hass.states.get(d[CONF_CONTROL])
             active = control is not None and control.state == d[CONF_START]
             low, high = float(d[CONF_MIN]), float(d[CONF_MAX])
@@ -294,7 +305,7 @@ class LoadController:
         return state.state == pending.target
 
     def _measured(self, sub):
-        return {p: current_in_amp(self.hass, sub.data.get(f"{CONF_CURRENT_PREFIX}{p}"))
+        return {p: self._read_current(sub.data.get(f"{CONF_CURRENT_PREFIX}{p}"))
                 if sub.data.get(f"{CONF_CURRENT_PREFIX}{p}") else 0.0 for p in PHASES}
 
     def _acknowledged(self, sub, pending: Pending) -> bool:
@@ -408,7 +419,7 @@ class LoadController:
             if previous is None or previous <= EPS:
                 continue
             entity = sub.data.get(f"{CONF_CURRENT_PREFIX}{phase}")
-            current = current_in_amp(self.hass, entity)
+            current = self._read_current(entity)
             if current is not None and previous - current >= 0.5:
                 pending.best_measured[phase] = current
                 advanced = True
@@ -527,10 +538,30 @@ class LoadController:
         if changed:
             await self._persist()
 
+    def _live_reading(self, entity_id):
+        """Use only the explicitly imported parking, never a physical installation."""
+        simulator_id = self.entry.data.get("simulator_entry_id")
+        if not simulator_id:
+            return None
+        readers = getattr(self.hass, "data", {}).get("charging_station_simulator_live_readers", {})
+        runtime = readers.get(simulator_id)
+        return runtime.read_live(entity_id) if runtime is not None else None
+
+    def _read_current(self, entity_id):
+        reading = self._live_reading(entity_id)
+        # A matched source with no reading remains unavailable; don't replace
+        # it with a stale published HA value. Older simulators fall back to HA.
+        if reading is not None and "current_a" in reading:
+            return reading["current_a"]
+        return current_in_amp(self.hass, entity_id)
+
     def _sim_attributes(self, sub):
         """Use simulator metadata only for an explicitly linked installation."""
         if not self.entry.data.get("simulator_entry_id"):
             return {}
+        reading = self._live_reading(sub.data[CONF_SETPOINT])
+        if reading is not None and "attributes" in reading:
+            return reading["attributes"]
         entity = self.hass.states.get(sub.data[CONF_SETPOINT])
         return getattr(entity, "attributes", {}) or {}
 
