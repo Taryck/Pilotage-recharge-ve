@@ -70,7 +70,7 @@ const { chromium } = require("playwright");
         simulator_outputs:{l1:"sensor.ev_sim_total_l1",l2:"sensor.ev_sim_total_l2",l3:"sensor.ev_sim_total_l3"},
         phase_entities:{l1:"sensor.lixee_irms1",l2:"sensor.ev_sim_total_l2",l3:"sensor.ev_sim_total_l3"},
         l1_current_a:70,l2_current_a:51,l3_current_a:48,
-        l1_threshold_a:60,l2_threshold_a:60,l3_threshold_a:60,
+        l1_threshold_a:60,l2_threshold_a:60,l3_threshold_a:60,efficiency_percent:100*169/180,
         rows:Array.from({length:20},(_,i)=>charger(i)),history_stream:"stream1",history_seq:60,
         recent_regulation_events:[
           {time:new Date(now-30000).toISOString(),event:"overload",total:{l1:70},limits:{l1:60},excess:{l1:10}},
@@ -103,7 +103,7 @@ const { chromium } = require("playwright");
         if(msg.type.endsWith("/history")){
           const all=e.id==="simulation"?window.points:[{seq:1,time:now-5000,total:[21,13,16],limit:[30,30,30],chargers:{}},{seq:2,time:now,total:[22,15,16],limit:[30,30,30],chargers:{}}];
           const reset=msg.stream!==e.history_stream||msg.after===undefined;
-          return structuredClone({stream:e.history_stream,seq:e.history_seq,reset,window_minutes:30,sample_seconds:5,points:reset?all:all.filter(p=>p.seq>msg.after)});
+          return structuredClone({stream:e.history_stream,seq:e.history_seq,reset,window_minutes:360,sample_seconds:5,points:reset?all:all.filter(p=>p.seq>msg.after)});
         }
         if(msg.type.endsWith("/configure_limit_source")){e.limit_entity=msg.entity;for(const p of ["l1","l2","l3"]){
           if(msg.fixed_value_a!==undefined)e.fixed_limits_a[p]=msg.fixed_value_a;
@@ -124,6 +124,14 @@ const { chromium } = require("playwright");
     await page.getByText("Pilotage recharge VE",{exact:true}).waitFor();
     await page.waitForFunction(()=>document.querySelector("ev-load-manager-panel").shadowRoot.querySelectorAll("svg path.total").length>=3);
     assert.equal(await page.locator("svg.graph-svg").count(),3);
+    const duration=page.getByRole("spinbutton",{name:"Durée affichée (min)"});
+    assert.equal(await duration.inputValue(),"120");
+    await duration.fill("45");await duration.press("Tab");
+    assert.equal(await duration.inputValue(),"45");
+    assert.equal(await page.locator("ev-load-manager-panel").evaluate(p=>p.minutes),45);
+    await duration.fill("0");await duration.press("Tab");
+    assert.equal(await duration.inputValue(),"45");
+    assert.equal(await page.locator(".efficiency strong").innerText(),"93,9 %");
     assert.ok(await page.locator("svg path.limit").count()>=3);
     assert.ok(await page.locator("svg path.area").count()>6);
     assert.equal(await page.locator("tbody").last().locator("tr").count(),20);

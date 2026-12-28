@@ -90,7 +90,7 @@ def test_history_bounded_by_time_and_capacity_and_installation():
     assert len(one.points) == model.MAX_POINTS
     assert one.read(one.stream, 1)["reset"]
     assert not two.points and one.stream != two.stream
-    one.append(snapshot, 9_000_000)
+    one.append(snapshot, one.points[-1]["time"] + model.HISTORY_MINUTES * 60_000 + 1)
     assert len(one.points) == 1
 
 
@@ -204,3 +204,14 @@ def test_common_limit_entity_is_authoritative_and_fixed_can_be_restored():
         assert c._state()[1] == dict.fromkeys(("l1", "l2", "l3"), 60)
         await c.async_stop()
     asyncio.run(run())
+
+
+def test_efficiency_uses_all_three_limits_and_unknown_reading_is_not_zero():
+    c,hass,entry,*_=runtime(limit=60)
+    for p,value in zip(("l1","l2","l3"),(59,58,59.5)):
+        hass.states.set("sensor.installation_"+p,value)
+    assert model.capture(hass,entry,read_current)["efficiency_percent"] == pytest.approx(98.0555556)
+    c.manual_limits["max_l2"]=58
+    assert model.capture(hass,entry,read_current)["efficiency_percent"] == pytest.approx(100*176.5/178)
+    hass.states.set("sensor.installation_l2","unavailable")
+    assert model.capture(hass,entry,read_current)["efficiency_percent"] is None

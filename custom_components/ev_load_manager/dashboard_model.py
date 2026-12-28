@@ -16,7 +16,7 @@ from .const import (
 )
 
 SAMPLE_SECONDS = 5
-HISTORY_MINUTES = 30
+HISTORY_MINUTES = 360
 MAX_POINTS = HISTORY_MINUTES * 60 // SAMPLE_SECONDS + 1
 
 
@@ -57,6 +57,9 @@ def capture(hass, entry, read_current, *, include_audit=True):
     phase_entities = {p: config.get(CONF_CURRENT_PREFIX + p) for p in PHASES}
     currents = {p: read_current(hass, phase_entities[p]) for p in PHASES}
     limits = effective_limits(entry, lambda entity: read_current(hass, entity))
+    efficiency = None
+    if all(_finite(currents[p]) is not None and _finite(limits[p]) is not None and limits[p] > 0 for p in PHASES):
+        efficiency = 100 * sum(currents.values()) / sum(limits.values())
     rows = []
     for sub in entry.subentries.values():
         if sub.subentry_type != SUBENTRY_TYPE_CHARGER:
@@ -95,7 +98,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
         "phase_entities": phase_entities,
         "limit_entity": config.get(CONF_LIMIT_ENTITY),
         "fixed_limits_a": {p: _finite(controller._options().get(CONF_THRESHOLD_PREFIX+p)) for p in PHASES},
-        "rows": rows,
+        "rows": rows, "efficiency_percent": efficiency,
         **{p + "_current_a": currents[p] for p in PHASES},
         **{p + "_threshold_a": limits[p] for p in PHASES},
         **{p + "_excess_a": (max(0.0, currents[p] - limits[p])
