@@ -6,15 +6,39 @@ from .const import DOMAIN, PHASES, CONF_CURRENT_PREFIX
 SIMULATOR_DOMAIN = "charging_station_simulator"
 
 
+def simulator_entity(hass, simulator_id, domain, suffix):
+    """Resolve and verify the actual registry owner (including renamed IDs)."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(domain, SIMULATOR_DOMAIN, f"{simulator_id}_{suffix}")
+    item = registry.async_get(entity_id) if entity_id else None
+    return entity_id if item and item.config_entry_id == simulator_id and item.platform == SIMULATOR_DOMAIN and item.disabled_by is None else None
+
+
 def simulator_outputs(hass, simulator_id):
     """Resolve only output totals of the linked simulator entry."""
     if not simulator_id:
         return None
-    registry = er.async_get(hass)
-    return {
-        p: registry.async_get_entity_id("sensor", SIMULATOR_DOMAIN, f"{simulator_id}_total_{p}")
-        for p in PHASES
+    return {p: simulator_entity(hass, simulator_id, "sensor", f"total_{p}") for p in PHASES}
+
+
+def simulator_charger_matches(hass, simulator_id, key, data):
+    """An imported subentry can issue commands only to its own virtual EV."""
+    if not simulator_id or not isinstance(key, str):
+        return False
+    prefix = f"{SIMULATOR_DOMAIN}:{simulator_id}:"
+    index = key.removeprefix(prefix)
+    if not key.startswith(prefix) or not index.isascii() or not index.isdigit() or len(index) > 3 or not 1 <= int(index) <= 100:
+        return False
+    if index != f"{int(index):02d}":
+        return False
+    suffix = f"borne_{index}"
+    expected = {
+        "setpoint": simulator_entity(hass, simulator_id, "number", suffix + "_setpoint"),
+        "control_entity": simulator_entity(hass, simulator_id, "select", suffix + "_command"),
+        **{CONF_CURRENT_PREFIX + p: simulator_entity(hass, simulator_id, "sensor", suffix + "_" + p) for p in PHASES},
     }
+    return (all(expected.values()) and all(data.get(k) == v for k, v in expected.items())
+            and data.get("start_value") == "Charging" and data.get("stop_value") == "Stopped")
 
 
 def _current_ids(hass, domains, excluded_platforms):

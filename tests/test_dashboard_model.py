@@ -215,3 +215,11 @@ def test_efficiency_uses_all_three_limits_and_unknown_reading_is_not_zero():
     assert model.capture(hass,entry,read_current)["efficiency_percent"] == pytest.approx(100*176.5/178)
     hass.states.set("sensor.installation_l2","unavailable")
     assert model.capture(hass,entry,read_current)["efficiency_percent"] is None
+
+
+def test_phase_label_uses_measurements_not_configuration():
+    assert model.connection_label({"l1":9.8,"l2":9.9,"l3":9.7}) == "Tri"
+    assert model.connection_label({"l1":0,"l2":25.1,"l3":0}) == "L2"
+    assert model.connection_label({"l1":0,"l2":0,"l3":0}) is None
+    assert model.connection_label({"l1":9,"l2":None,"l3":0}) is None
+    assert model.connection_label({"l1":9,"l2":0,"l3":9}) == "L1 / L3"

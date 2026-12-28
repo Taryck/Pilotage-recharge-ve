@@ -13,6 +13,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, CONF_LIMIT_REVISION
 from .controller import LoadController
+from .reduction_policy import ReductionPolicy, POLICY_FILENAME
 from .dashboard_model import saved_manual_limits
 
 PLATFORMS = ["sensor"]
@@ -60,6 +61,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     runtime.controller = LoadController(hass, entry)
+    try:
+        runtime.controller.reduction_policy = await hass.async_add_executor_job(
+            ReductionPolicy.load, hass.config.path(POLICY_FILENAME))
+    except Exception:
+        _LOGGER.warning("Invalid custom reduction policy; using built-in strategy", exc_info=True)
+        runtime.controller._record("reduction_policy_error",
+                                   message="Custom policy could not be loaded; using balanced strategy")
     await runtime.controller.async_start()
     from .dashboard import register
     await register(hass, entry)

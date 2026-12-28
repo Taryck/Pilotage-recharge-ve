@@ -1,6 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
-const VERSION = "0.5.7";
+const VERSION = "0.5.8";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
@@ -27,7 +27,7 @@ const WORDS = {
     invalid_value:"Saisir une valeur numérique valide.", invalid_limit:"Limite autorisée : 0,1 à 10 000 A.",
     invalid_setpoint:"Consigne hors limites configurées.", pending:"Une commande est déjà en attente.",
     not_found:"Installation ou borne introuvable.", invalid:"La commande n'a pas pu être appliquée.",
-    unknown:"Événement", calculation_start:"Calcul de correction", calculation_step:"Étape virtuelle",
+    unknown:"Événement", reduction_policy_error:"Stratégie personnalisée refusée · stratégie équilibrée utilisée", calculation_start:"Calcul de correction", calculation_step:"Étape virtuelle",
     calculation_result:"Plan de correction", manual_limit:"Limite modifiée", manual_setpoint:"Consigne manuelle",
     commandEvent:"Commande envoyée", acknowledged:"Commande confirmée", ack_timeout:"Commande non confirmée",
     overloadEvent:"Seuil dépassé", overload_cleared:"Retour à la normale", error:"Erreur de régulation",
@@ -64,7 +64,7 @@ const WORDS = {
     invalid_value:"Enter a valid numeric value.", invalid_limit:"Allowed limit: 0.1 to 10,000 A.",
     invalid_setpoint:"Setpoint outside configured limits.", pending:"A command is already pending.",
     not_found:"Installation or charger not found.", invalid:"The command could not be applied.",
-    unknown:"Event", calculation_start:"Correction calculation", calculation_step:"Virtual step",
+    unknown:"Event", reduction_policy_error:"Custom strategy rejected · balanced strategy used", calculation_start:"Correction calculation", calculation_step:"Virtual step",
     calculation_result:"Correction plan", manual_limit:"Limit changed", manual_setpoint:"Manual setpoint",
     commandEvent:"Command sent", acknowledged:"Command confirmed", ack_timeout:"Command not confirmed",
     overloadEvent:"Limit exceeded", overload_cleared:"Overload cleared", error:"Regulation error",
@@ -416,7 +416,7 @@ class Dashboard extends HTMLElement {
   setNotice(text,error=false) {this.notice.textContent=text;this.notice.classList.toggle("error",error);}
   makeEditor(parent,kind,target,min,max,label) {
     const box=node(parent,"div","","edit");
-    const input=node(box,"input");input.type="number";input.step="any";input.min=min;input.max=max;input.required=true;
+    const input=node(box,"input");input.type="number";input.step=kind==="setpoint"?"1":"any";input.min=kind==="setpoint"?Math.ceil(min):min;input.max=kind==="setpoint"?Math.floor(max):max;input.required=true;
     input.setAttribute("aria-label",label);node(box,"span","A","unit");
     const editor={input,kind,target,dirty:false,current:null,locked:false};
     editor.button=this.button(box,this.t("apply"),()=>this.apply(editor));
@@ -429,8 +429,8 @@ class Dashboard extends HTMLElement {
   }
   setEditor(editor,value,locked=false,min=null,max=null) {
     editor.current=value;editor.locked=locked;
-    if(finite(min))editor.input.min=min;
-    if(finite(max))editor.input.max=max;
+    if(finite(min))editor.input.min=editor.kind==="setpoint"?Math.ceil(min):min;
+    if(finite(max))editor.input.max=editor.kind==="setpoint"?Math.floor(max):max;
     if(editor.dirty && finite(value) && Number(editor.input.value)===value)editor.dirty=false;
     this.syncEditor(editor);
   }
@@ -717,7 +717,7 @@ class Dashboard extends HTMLElement {
     for(const [id,r] of v.rows)if(!ids.has(id)){r.row.remove();this.editors.delete(r.editor);v.rows.delete(id);}
     for(const c of entry.rows){
       let r=v.rows.get(c.id);if(!r){r=this.createRow(c);v.rows.set(c.id,r);}
-      r.label.textContent=c.name;r.swatch.style.background=v.colors.get(c.id);r.row.classList.toggle("modified",c.modified);
+      r.label.textContent=c.name+(c.connection ? " ("+c.connection+")" : "");r.swatch.style.background=v.colors.get(c.id);r.row.classList.toggle("modified",c.modified);
       const unavailable=c.active===null||!finite(c.setpoint)||PHASES.some(p=>!finite(c[p+"_current_a"]));
       const key=c.pending?"waiting":c.stopped_by_module?"stopped":unavailable?"unavailable":c.modified?"modified":
         c.active&&PHASES.some(p=>c[p+"_current_a"]>0.05)?"charging":"idle";
@@ -945,6 +945,7 @@ class Dashboard extends HTMLElement {
     if(k==="manual_setpoint")return {key:k,color:"info",body:[name+" · "+transition(event.previous,event.target)]};
     if(k==="command")return {key:"commandEvent",color:event.action==="stop"||event.action==="reduce"?"warn":"info",body:[commandLine(event)]};
     if(k==="acknowledged"||k==="entity_confirmed"||k==="command_superseded")return {key:k,color:k==="acknowledged"?"good":"info",body:[commandLine(event)]};
+    if(k==="reduction_policy_error")return {key:k,color:"bad",body:[event.message]};
     if(k==="command_error")return {key:k,color:"bad",body:[commandLine(event),event.message]};
     if(k==="ack_timeout")return {key:k,color:"bad",body:[commandLine(event),event.reason?this.t(event.reason):"",finite(event.delay_seconds)?this.fmt(event.delay_seconds,1)+" "+this.t("second"):"",
       finite(event.observed_setpoint)?this.t("observed")+" : "+this.amps(event.observed_setpoint):"",

@@ -66,6 +66,8 @@ def import_function():
         "ConfigEntryState": SimpleNamespace(LOADED="loaded"),
         "MappingProxyType": MappingProxyType,
         "_validate_charger": lambda hass, data: None,
+        "simulator_outputs": lambda hass, sid: {p: f"sensor.total_{p}" for p in ("l1","l2","l3")},
+        "simulator_charger_matches": lambda hass, sid, key, data: True,
     }
     globals_.update(tuning_constants)
     exec(compile(module, str(path), "exec"), globals_)

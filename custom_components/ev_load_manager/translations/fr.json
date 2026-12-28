@@ -28,7 +28,8 @@
     },
     "error": {
       "invalid_limit_entity": "Choisir une entité de limite externe avec une unité de courant.",
-      "invalid_sources": "Sélectionnez trois capteurs avec une unité d’intensité."
+      "invalid_sources": "Sélectionnez trois capteurs avec une unité d’intensité.",
+      "invalid_threshold": "Choisir une limite finie entre 0,1 et 10 000 A."
     }
   },
   "options": {
@@ -56,7 +57,8 @@
       "simulator_missing": "Les sorties du simulateur lié ne sont pas enregistrées. Rechargez le simulateur.",
       "simulator_sources": "Utilisez les trois sorties de courant total du simulateur lié.",
       "invalid_sources": "Sélectionnez un capteur de courant valide pour chaque phase.",
-      "invalid_limit_entity": "Choisir une entité de limite externe avec une unité de courant."
+      "invalid_limit_entity": "Choisir une entité de limite externe avec une unité de courant.",
+      "invalid_threshold": "Choisir une limite finie entre 0,1 et 10 000 A."
     }
   },
   "config_subentries": {
@@ -100,7 +102,8 @@
         "same_command_values": "Les valeurs de marche et d'arrêt doivent différer",
         "invalid_select_option": "Valeur absente des options du select",
         "invalid_boolean_values": "Pour switch et input_boolean, utiliser on et off",
-        "unsupported_control_domain": "Type d'entité de commande non pris en charge."
+        "unsupported_control_domain": "Type d'entité de commande non pris en charge.",
+        "simulator_sources": "Synchroniser les bornes du simulateur; le raccordement à des entités physiques est interdit."
       }
     }
   },
