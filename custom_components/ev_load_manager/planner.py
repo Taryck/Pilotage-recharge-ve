@@ -6,6 +6,7 @@ then the controller sends one command per changed charger in parallel.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil, floor
 from typing import Mapping
 
 PHASES = ("l1", "l2", "l3")
@@ -24,6 +25,7 @@ class Charger:
     maximum: float
     original: float | None = None
     active: bool = True
+    step: float = 1.0
 
     def phases(self) -> tuple[str, ...]:
         """Phases where this charger demonstrably draws current."""
@@ -82,7 +84,7 @@ def decide(totals: Mapping[str, float | None],
         possible = [c for c in chargers if c.active and c.setpoint is not None
                     and c.setpoint - c.minimum >= 1 - EPS
                     and c.largest_draw(hot) > EPS]
-        possible.sort(key=lambda c: (-c.largest_draw(hot), c.identifier))
+        possible.sort(key=lambda c: (-len(c.phases()), -c.largest_draw(hot), c.identifier))
         if possible:
             c = possible[0]
             return Decision("reduce", c.identifier,
@@ -92,7 +94,7 @@ def decide(totals: Mapping[str, float | None],
         # Stop a still-drawing charger only after all reducible candidates
         # on the overloaded phase have reached their minimum.
         stoppable = [c for c in chargers if c.active and c.largest_draw(hot) > EPS]
-        stoppable.sort(key=lambda c: (-c.largest_draw(hot), c.identifier))
+        stoppable.sort(key=lambda c: (-len(c.phases()), -c.largest_draw(hot), c.identifier))
         if stoppable:
             return Decision("stop", stoppable[0].identifier,
                             reason="Exceeded threshold at charger minimum")
@@ -109,7 +111,7 @@ def decide(totals: Mapping[str, float | None],
         float(limits[p]) - float(totals[p]) >= recovery_margin - EPS
         for p in c.phases())]
     eligible.sort(key=lambda c: (
-        sum(c.currents[p] or 0 for p in PHASES),
+        len(c.phases()), sum(c.currents[p] or 0 for p in PHASES),
         -(c.original - c.setpoint), c.identifier,
     ))
     if eligible:
@@ -142,8 +144,9 @@ def plan_reductions(
 ) -> ReductionPlan:
     """Compute the *whole* shedding plan before sending any HA service call.
 
-    Rank by highest PROJECTED amperage on an overloaded phase. At equal draw,
-    prefer the charger closest to the ORIGINAL setpoint. Use its current setpoint
+    Prefer multiphase chargers (three before one) that can relieve a hot
+    phase. Within that group rank by highest PROJECTED current, then prefer
+    the charger closest to the ORIGINAL setpoint. Use its current setpoint
     as original when no snapshot exists. Lower one virtual amp, recompute the
     entire ranking and repeat, then return aggregate final setpoints.
 
@@ -190,11 +193,11 @@ def plan_reductions(
             if draw <= c.minimum + EPS:
                 continue
             distance = max(0.0, (c.original if c.original is not None else c.setpoint) - here)
-            eligible.append((-draw, distance, c.identifier, c))
+            eligible.append((-len(c.phases()), -draw, distance, c.identifier, c))
         if not eligible:
             break
-        eligible.sort(key=lambda item: (item[0], item[1], item[2]))
-        selected = eligible[0][3]
+        eligible.sort(key=lambda item: item[:4])
+        selected = eligible[0][4]
         sid = selected.identifier
         before = projected[sid]
         # Skip useless steps above the actual (or forecast) draw; the next
@@ -202,8 +205,18 @@ def plan_reductions(
         highest = max(draws[sid][p] for p in hot)
         after = round(max(selected.minimum, min(before - 1, highest - 1)), 3)
         # Keep whole-amp service targets whenever the source uses whole amps.
-        if float(before).is_integer() and float(selected.minimum).is_integer():
-            after = max(selected.minimum, float(int(after)))
+        if selected.step < 1:
+            # Fine-grained simulator/number controls can trim the final
+            # fraction instead of discarding a whole amp.
+            step = selected.step
+            need = max(remaining[p] for p in hot if draws[sid][p] > selected.minimum + EPS)
+            wanted = min(before - step, highest - max(step, min(1.0, need)))
+            after = round(max(selected.minimum, selected.minimum +
+                              floor((wanted - selected.minimum) / step + EPS) * step), 3)
+        elif float(before).is_integer() and float(selected.minimum).is_integer():
+            # The next integer below a fractional measurement is sufficient.
+            # Flooring (highest - 1) unnecessarily discarded almost 1 A.
+            after = max(selected.minimum, min(before - 1, float(ceil(highest) - 1)))
         projected[sid] = after
         targets[sid] = after
         for p in PHASES:
@@ -223,13 +236,14 @@ def plan_reductions(
         while any(v > stop_reserve.get(p, 0) + EPS for p,v in remaining.items()):
             hot = {p for p, v in remaining.items() if v > stop_reserve.get(p, 0) + EPS}
             candidates = [
-                (max(draws[c.identifier][p] for p in hot), c.identifier)
+                (len(c.phases()), max(draws[c.identifier][p] for p in hot), c.identifier)
                 for c in chargers if c.identifier in draws
                 and c.identifier not in unavailable_ids and c.identifier not in stops
+                and max(draws[c.identifier][p] for p in hot) > EPS
             ]
             if not candidates:
                 break
-            draw, sid = sorted(candidates, key=lambda x: (-x[0], x[1]))[0]
+            _, draw, sid = sorted(candidates, key=lambda x: (-x[0], -x[1], x[2]))[0]
             if draw <= EPS:
                 break
             stops.append(sid)

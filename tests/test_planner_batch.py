@@ -129,3 +129,12 @@ def test_soft_margin_does_not_make_unnecessary_stop_at_minimum():
                                     stop_reserve={"l1":2})
     assert plan.targets == {"one":6} and not plan.stops
     assert plan.remaining["l1"] == 1
+
+
+def test_triphasic_shed_before_larger_mono_at_fractional_precision():
+    from dataclasses import replace
+    stations = [charger("mono", 32), replace(charger("tri",16,mode="tri"),step=.1)]
+    plan = planner.plan_reductions(totals(l1=64,l2=30,l3=30),
+                                   limits(l1=59.5,l2=60,l3=60),stations)
+    assert plan.targets == {"tri":11.5}
+    assert not any(plan.remaining.values())

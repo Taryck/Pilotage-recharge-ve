@@ -1,6 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
-const VERSION = "0.5.5";
+const VERSION = "0.5.6";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
@@ -10,7 +10,7 @@ const WORDS = {
     normal:"Normal", overload:"Dépassement", unavailable:"Indisponible", phase:"Phase",
     limitTitle:"Limite de courant commune", numberMode:"Nombre", entityMode:"Entité", limitUnit:"Unité d’intensité", limitMixed:"Limites fixes différentes par phase", limitNote:"Une entité peut imposer une limite par phase ; en mode fixe, appliquez une valeur commune ou ajustez chaque phase.", fixedLimit:"Valeurs fixes (A)", limitSource:"Source de la limite", saveLimitSource:"Enregistrer la source de limite", commonLimit:"Valeur fixe commune", entity_limit:"Limite imposée par une entité.", invalid_limit_entity:"Sélectionnez une entité de limite en ampères.", limit_unavailable:"Limite indisponible : régulation suspendue", limit_available:"Limite de nouveau disponible", threshold:"Limite", margin:"Marge", excess:"Dépassement", apply:"Appliquer", current:"Courant total",
     total:"Total mesuré", other:"Hors bornes", colors:"Couleurs des bornes dans le tableau",
-    history:"Évolution des intensités", historyWindow:"Fenêtre historique",
+    history:"Évolution des intensités", historyWindow:"Durée affichée (min)", efficiency:"Taux d’efficacité", efficiencyHint:"Courant total / capacité totale",
     collecting:"Historique en cours de collecte", historyNote:"Mesures toutes les 5 s · depuis le chargement de l'intégration",
     dataGap:"Mesures indisponibles : le tracé est interrompu.", noHistory:"Aucun historique disponible.",
     chargers:"Bornes pilotées", charger:"Borne", status:"État", initial:"Mémorisée", setpoint:"Consigne",
@@ -47,7 +47,7 @@ const WORDS = {
     normal:"Normal", overload:"Overload", unavailable:"Unavailable", phase:"Phase",
     limitTitle:"Common current limit", numberMode:"Number", entityMode:"Entity", limitUnit:"Current unit", limitMixed:"Different fixed limits per phase", limitNote:"An entity can define the current limit per phase; in fixed mode apply a common value or adjust each phase.", fixedLimit:"Fixed values (A)", limitSource:"Limit source", saveLimitSource:"Save limit source", commonLimit:"Common fixed value", entity_limit:"Limit defined by an entity.", invalid_limit_entity:"Select a current-limit entity.", limit_unavailable:"Limit unavailable: regulation paused", limit_available:"Limit available again", threshold:"Limit", margin:"Headroom", excess:"Excess", apply:"Apply", current:"Total current",
     total:"Measured total", other:"Non-charger load", colors:"Charger colors in the table",
-    history:"Current over time", historyWindow:"History window",
+    history:"Current over time", historyWindow:"Displayed duration (min)", efficiency:"Utilization", efficiencyHint:"Total current / total capacity",
     collecting:"Collecting history", historyNote:"Samples every 5 s · since integration load",
     dataGap:"Unavailable readings: gaps are shown.", noHistory:"No history available.",
     chargers:"Managed chargers", charger:"Charger", status:"Status", initial:"Saved", setpoint:"Setpoint",
@@ -105,7 +105,7 @@ small, .muted {color:var(--muted);font-size:12px}
 .card {background:var(--card);border:1px solid var(--line);border-radius:12px;min-width:0}
 .card-head {padding:14px 16px}
 .card-body {padding:0 16px 14px}
-.metrics {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.metrics {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,.8fr);gap:12px;margin-bottom:16px}
 .metric {padding:14px 16px;min-width:0}
 .metric strong {font-variant-numeric:tabular-nums;font-size:26px;line-height:1.2;font-weight:650;white-space:nowrap}
 .metric .metric-value {display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;margin:7px 0}
@@ -217,6 +217,8 @@ summary {cursor:pointer;font-weight:600}
 .notice.error {border-left-color:var(--danger);color:var(--danger)}
 .notice:empty {display:none}
 @container (max-width:880px) {.main-grid{grid-template-columns:minmax(0,1fr)}.audit{position:static}.audit-list{max-height:460px}}
+.history-range {display:flex;align-items:center;gap:6px;flex-wrap:wrap}.history-range input {width:80px;text-align:right}.efficiency .metric-value {margin-top:14px}
+@container (max-width:900px) {.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:570px) {.metrics,.settings-phases{grid-template-columns:1fr}.metric{padding:10px 14px}.metric .edit{margin-top:6px}.graph{padding:8px}.card-head{padding:12px}.card-body{padding:0 12px 12px}h1{font-size:22px}}
 `;
 
@@ -379,7 +381,7 @@ class Dashboard extends HTMLElement {
     this.main=node(this.shadowRoot,"main"); this.generation=0; this.historyByEntry=new Map();
     // Do not write HTMLElement.lang (a reflected attribute) in the constructor.
     // HA creates this element synchronously with document.createElement().
-    this.minutes=5; this.entries=[]; this.localeKey="fr"; this.words=WORDS.fr;
+    this.minutes=120; this.entries=[]; this.localeKey="fr"; this.words=WORDS.fr;
     this.awaitingSnapshot=true; this.refreshError=false; this.applying=false;
   }
   set hass(v) {
@@ -492,7 +494,7 @@ class Dashboard extends HTMLElement {
           const result=await this._hass.callWS({type:DOMAIN+"/history",entry:entry.id,
             ...(cache?{stream:cache.stream,after:cache.seq}:{})});
           const points=result.reset||!cache?result.points:[...cache.points,...result.points];
-          const cutoff=(points.at(-1)?.time||0)-(result.window_minutes||30)*60000;
+          const cutoff=(points.at(-1)?.time||0)-(result.window_minutes||360)*60000;
           const bounded=points.filter(p=>p.time>=cutoff).slice(-361);
           this.historyByEntry.set(entry.id,{stream:result.stream,seq:result.seq,points:bounded});
           if(generation===this.generation&&this.selected===entry.id)this.renderCharts(entry);
@@ -626,14 +628,21 @@ class Dashboard extends HTMLElement {
       const editor=this.makeEditor(metric,"limit",p,.1,10000,this.t("threshold")+" "+p.toUpperCase()+" (A)");
       phaseCards[p]={metric,status,current,limit,bar,margin,editor};
     }
+    const utilization=node(metrics,"section","","card metric efficiency");
+    node(utilization,"h3",this.t("efficiency"));
+    const efficiency=node(node(utilization,"div","","metric-value"),"strong");
+    const efficiencyBar=node(node(utilization,"div","","meter"),"span");
+    node(utilization,"small",this.t("efficiencyHint"));
     const grid=node(this.body,"div","","main-grid");
     const left=node(grid,"div","","left");
     const chartCard=node(left,"section","","card");
     const chartHead=node(chartCard,"div","","card-head");
     const ch=node(chartHead,"div");node(ch,"h2",this.t("history"));node(ch,"small",this.t("historyNote"));
-    const range=node(chartHead,"select");range.setAttribute("aria-label",this.t("historyWindow"));
-    for(const minutes of [5,15,30]){const opt=node(range,"option",minutes+" "+this.t("minutes"));opt.value=minutes;}
-    range.value=this.minutes;range.onchange=()=>{this.minutes=Number(range.value);this.renderCharts(this.view.entry);};
+    const rangeBox=node(chartHead,"label","","history-range");
+    node(rangeBox,"small",this.t("historyWindow"));
+    const range=node(rangeBox,"input");range.type="number";range.min="1";range.max="360";range.step="1";range.required=true;
+    range.setAttribute("aria-label",this.t("historyWindow"));range.value=this.minutes;
+    range.onchange=()=>{if(!range.checkValidity()){range.value=this.minutes;return;}this.minutes=range.valueAsNumber;this.renderCharts(this.view.entry);};
     const cb=node(chartCard,"div","","card-body");
     const legend=node(cb,"div","","legend");
     for(const [key,cls] of [["total",""],["threshold","limit"],["other","other"]]){
@@ -660,7 +669,7 @@ class Dashboard extends HTMLElement {
     const filter=node(audit,"label","","audit-filter");const detailed=node(filter,"input");detailed.type="checkbox";
     node(filter,"span",this.t("details"));detailed.onchange=()=>this.renderAudit(this.view.entry,true);
     const auditList=node(audit,"div","","audit-list");
-    this.view={id:entry.id,entry,settings,mapping,configRows,phaseCards,graphViews,body,empty,stationCount,
+    this.view={id:entry.id,entry,settings,mapping,configRows,phaseCards,efficiency,efficiencyBar,utilization,graphViews,body,empty,stationCount,
       sourceNote,sourceWarning,sourceFields,useOutputs,saveSources,sourceDirty:false,
       limitSelect,limitState,limitSave,limitDirty:false,limitMode:null,numericDirty:false,limitUnitValue:"A",
       limitModeControl,limitField,commonField,limitNumber,limitUnit,
@@ -685,6 +694,10 @@ class Dashboard extends HTMLElement {
       card.margin.textContent=available?this.t(over?"excess":"margin")+" : "+this.amps(Math.abs(limit-total)):"—";
       this.setEditor(card.editor,limit,!!entry.limit_entity);
     }
+    const rate=entry.efficiency_percent;
+    v.efficiency.textContent=finite(rate)?this.fmt(rate,1)+" %":"—";
+    v.efficiencyBar.style.width=(finite(rate)?Math.max(0,Math.min(100,rate)):0)+"%";
+    v.utilization.classList.toggle("over",finite(rate)&&rate>100);
     this.renderRows(entry);this.renderSourceConfig(entry);this.renderLimitConfig(entry);this.renderConfig(entry);this.renderAudit(entry);this.renderCharts(entry);
   }
   createRow(c) {

@@ -179,6 +179,8 @@ async def run(directory, port):
                 history = await request(admin, {"type":"ev_load_manager/history","entry":entry.entry_id},3)
                 assert history["success"] and history["result"]["points"]
                 initial = history["result"]
+                assert initial["window_minutes"] == 360
+                assert abs(row["efficiency_percent"] - 100 * sum(row[p+"_current_a"] for p in ("l1","l2","l3")) / 180) < .001
                 # Dashboard limit + existing real controller service path.
                 applied = await request(admin, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"limit","target":"l1","value":45},4)
                 assert applied["success"], applied

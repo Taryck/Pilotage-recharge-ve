@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.5 : régulation asymétrique, confirmations physiques et diagnostic.**
+**Version 0.5.6 : priorité monophasée, utilisation de la capacité et reprise après fin de recharge.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,24 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Version 0.5.6 — Optimisation de la capacité
+
+- Délestage : priorité aux triphasées avant les monophasées ; restauration
+  en priorité des monophasées. Les arrêts restent possibles si les baisses
+  ne suffisent pas.
+- Marge de régulation et de reprise en simulation de 0,7 A : cible nominale
+  59,3 A pour un seuil de 60 A, lorsque la demande le permet. Avec le simulateur
+  0.4.4, la consigne est réglable par dixièmes d'ampère. Sur une installation
+  réelle, les commandes restent au pas de 1 A. Les fluctuations de mesure,
+  rampes et minima matériels peuvent modifier les intensités instantanées.
+- Reprise progressive : une augmentation de 4 A maximum par phase et par
+  tranche de 10 s, après la stabilisation de 15 s. Plusieurs phases indépendantes
+  peuvent reprendre ensemble. Une session terminée ne réserve plus de courant
+  et n'est pas redémarrée automatiquement.
+- Durée de visualisation (en minutes), 120 par défaut, de 1 à 360.
+- Taux d'efficacité : somme des courants mesurés / somme des limites × 100,
+  avec une décimale. Indisponible si une mesure ou une limite manque.
 
 ## Version 0.5.5 — Stabilisation du pilotage
 
@@ -109,13 +127,13 @@ Après la mise à jour HACS, redémarrer Home Assistant puis recharger la page (
 Le panneau **Pilotage VE** dans la barre latérale est réservé aux administrateurs Home Assistant. Il permet de choisir une installation, réelle ou simulée, sans mélanger leurs mesures et leurs commandes.
 
 - **L1, L2, L3** : trois cartes indiquent le courant total mesuré (A), la limite (A), la marge ou le dépassement (A). Les surcharges sont signalées en rouge.
-- **Historique des intensités** : trois graphiques temporels avec une couleur propre à chaque borne, empilement de leurs courants mesurés, autres consommations en gris, courbe du courant total mesuré et limite en rouge. Le survol affiche les mesures ; les plages 5, 15 et 30 minutes sont disponibles. Une mesure indisponible est représentée comme telle, jamais comme une consommation nulle.
+- **Historique des intensités** : trois graphiques temporels avec une couleur propre à chaque borne, empilement de leurs courants mesurés, autres consommations en gris, courbe du courant total mesuré et limite en rouge. Le survol affiche les mesures ; la durée est saisissable de 1 à 360 minutes (120 par défaut). Une mesure indisponible est représentée comme telle, jamais comme une consommation nulle.
 - **Bornes pilotées** : tableau avec état, consigne initiale mémorisée, consigne actuelle et mesures L1/L2/L3 en ampères. Les consignes modifiées sont mises en évidence. Les champs et boutons permettent de modifier une consigne ou une limite sans recharger l'intégration. Une commande en attente doit être confirmée ou traitée avant d'en envoyer une nouvelle à cette borne. L'automate reste actif : il peut corriger une consigne manuelle lorsque nécessaire.
 - **Journal des décisions** : colonne de droite sur grand écran (sous le tableau sur mobile), événements opérationnels récents, commandes, confirmations, erreurs et corrections. Le détail des calculs de l'automate est disponible séparément pour ne pas masquer les événements importants.
 - **Paramétrage** : le bloc Sources de courant permet de modifier directement les trois entrées du gestionnaire. Le bouton Paramétrage ouvre aussi un récapitulatif des entités de chaque borne. Les boutons de configuration ouvrent la page native de l'intégration dans Home Assistant, où modifier les capteurs de phase, ajouter, reconfigurer ou supprimer une sous-entrée de borne. Les changements structurels rechargent l'intégration.
 - **Langue** : interface entièrement en français ou en anglais selon la langue Home Assistant, sans libellé bilingue.
 
-Les courants sont échantillonnés toutes les 5 secondes par le serveur, même lorsque le tableau de bord est fermé. Cet historique de 30 minutes et le journal opérationnel récent (200 événements maximum par installation) sont en mémoire : ils repartent à zéro au chargement ou rechargement. Le tableau ne reconstitue pas l'historique antérieur depuis le Recorder. Le Journal de bord Home Assistant conserve sa propre durée de rétention.
+Les courants sont échantillonnés toutes les 5 secondes par le serveur, même lorsque le tableau de bord est fermé. Cet historique de 360 minutes et le journal opérationnel récent (200 événements maximum par installation) sont en mémoire : ils repartent à zéro au chargement ou rechargement. Le tableau ne reconstitue pas l'historique antérieur depuis le Recorder. Le Journal de bord Home Assistant conserve sa propre durée de rétention.
 
 Les limites modifiées depuis le tableau de bord sont enregistrées dans le stockage de l'intégration. Une confirmation ultérieure des options natives rend leurs valeurs prioritaires. Les commandes de consigne suivent les mêmes règles et contrôles que le pilotage ; les modifier peut provoquer des corrections automatiques. Utiliser une installation simulée pour les essais.
 
@@ -159,9 +177,9 @@ Sur événement de capteur ou à chaque intervalle de contrôle, on calcule les 
 
 1. Calculer l'intensité à récupérer pour chacune des phases en surcharge.
 2. Repérer les bornes qui consomment sur ces phases, en respectant leur intensité minimale configurable.
-3. Choisir virtuellement la borne qui **consomme le plus** sur une phase en surcharge.
+3. Choisir virtuellement une borne triphasée en priorité, puis celle qui **consomme le plus** dans son groupe sur une phase en surcharge.
 4. En cas d'**égalité d'intensité**, choisir la borne **la plus proche de sa consigne de départ mémorisée**, c'est-à-dire celle qui a été le moins réduite. Cette règle favorise une borne encore à 8 A (si son vrai minimum permet de la réduire) plutôt qu'une borne initialement à 32 A déjà descendue à 8 A.
-5. Abaisser la consigne par pas d'environ 1 A effectif (sauter les consignes sans effet physique). Ne déduire que le courant réellement plafonné sur chaque phase.
+5. Abaisser la consigne par pas d'environ 1 A effectif (jusqu'au dixième d'ampère dans le simulateur compatible) (sauter les consignes sans effet physique). Ne déduire que le courant réellement plafonné sur chaque phase.
 6. **Reclasser toutes les bornes** en tenant compte des valeurs projetées, puis refaire un pas virtuel de 1 A jusqu'à compenser tous les dépassements possibles.
 7. Regrouper les pas virtuels : une seule consigne finale par borne. Si les baisses ne suffisent pas, ajouter les arrêts nécessaires au même plan. Sauvegarder les snapshots en un lot puis envoyer toutes les commandes sans attendre la réponse des autres.
 8. Contrôler les nouvelles consignes **et les courants réellement mesurés**. En cas de non-confirmation après le délai configuré **sans progrès**, envoyer directement **l'arrêt** à la borne, **sans réessai**. Une borne qui continue effectivement à diminuer son courant n'est pas arrêtée uniquement parce qu'une grosse réduction prend plus longtemps.
@@ -173,21 +191,21 @@ Sur événement de capteur ou à chaque intervalle de contrôle, on calcule les 
 - Pour **8 A** à récupérer, le reclassement et le départage donnent **16 → 10 A**, **12 → 10 A**, et **10 A inchangé**.
 - Le classement ne répartit donc pas mécaniquement −1 A sur toutes les bornes.
 
-Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas. Une surcharge impossible à résorber (consommation hors bornes, équipement indisponible ou commandes en cours) reste explicitement signalée. En simulation, le plan conserve si possible 2 A de réserve sur les phases devant être réduites, sans imposer d'arrêt uniquement pour cette marge.
+Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas. Une surcharge impossible à résorber (consommation hors bornes, équipement indisponible ou commandes en cours) reste explicitement signalée. En simulation, le plan vise une réserve de 0,7 A sur les phases surchargées.
 
 **Mémorisation :** la consigne initiale, la commande initiale et les courants initiaux sont sauvegardés sur disque **avant toute première réduction effective** et conservés pendant les vagues successives.
 
 ### 3. Restauration progressive
 
-Après 15 s sans dépassement mesuré ni anticipé, avec les commandes de délestage confirmées, le contrôleur autorise **une seule action de reprise toutes les 10 s** au plus. Une augmentation est limitée à 1 A et laisse au moins 3 A de marge après application sur chaque phase utilisée. Tout nouveau dépassement interrompt la reprise. Ordre : courant mesuré croissant, puis réduction cumulée décroissante.
+Après 15 s de stabilité, avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Une augmentation est limitée à 4 A et vise une marge de 0,7 A après application. Les monophasées sont prioritaires. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
 
-Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage, sous réserve de la marge nécessaire pour leur courant minimal ; la consigne est d'abord préparée à ce minimum ; elles ne doivent pas rester indéfiniment en attente pendant que d'autres bornes remontent.
+Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage au sein de leur groupe mono/tri, sous réserve de marge pour leur courant minimal. La consigne est d'abord préparée à ce minimum. Une borne terminée n'est pas redémarrée.
 
 La restauration ne dépasse ni la consigne initiale mémorisée ni le nouveau maximum configuré. Le snapshot est supprimé lorsque la cible restaurable `min(consigne_initiale, nouveau_maximum)` est atteinte, même si le maximum a été réduit entre-temps.
 
 ### 4. Fin de recharge : suppression de la valeur initiale
 
-**Une borne active à 0 A sans commande en attente ni rampe prévue peut perdre son ancien snapshot.** Il n'y a plus de recharge à restaurer. L'état absent d'une phase non configurée vaut 0 A ; une phase configurée mais indisponible ne déclenche pas cette suppression.
+**Les bornes inactives ne réservent pas leur consigne : seules les mesures résiduelles de rampe sont comptées. Une session simulée terminée efface son snapshot, même si précédemment arrêtée par le module. Une borne active à 0 A sans commande en attente ni rampe prévue peut perdre son ancien snapshot.** Il n'y a plus de recharge à restaurer. L'état absent d'une phase non configurée vaut 0 A ; une phase configurée mais indisponible ne déclenche pas cette suppression.
 
 Exception temporaire : une borne que le module vient lui-même de redémarrer peut rester à 0 A pendant sa rampe physique de reprise ; une courte fenêtre de grâce évite d'effacer son état immédiatement. Une borne volontairement arrêtée et non arrêtée par le module perd également son snapshot.
 

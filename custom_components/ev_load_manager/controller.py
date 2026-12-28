@@ -30,8 +30,10 @@ EPS = 0.05
 PHYSICAL_TOLERANCE = 0.4
 RECOVERY_STABLE_SECONDS = 15.0
 RECOVERY_INTERVAL_SECONDS = 10.0
-RECOVERY_HEADROOM_A = 3.0
-SIMULATION_RESERVE_A = 2.0
+RECOVERY_HEADROOM_A = 0.7
+SIMULATION_RESERVE_A = 0.7
+RECOVERY_MAX_STEP_A = 4.0
+SIMULATOR_NOISE_A = 0.25
 OVERLOAD_REMINDER_SECONDS = 30.0
 PHYSICAL_MAX_WAIT_SECONDS = 90.0
 
@@ -260,11 +262,16 @@ class LoadController:
             if not 0 <= low <= high or not all(isfinite(x) for x in (low, high)):
                 raise ValueError(f"Invalid current limits for charger {sub.title}")
             snapshot = self.runtime.snapshots.get(sub.subentry_id, {})
+            # Honor fine setpoint granularity advertised by the linked
+            # simulator; real hardware retains its existing 1 A control.
+            step = self._sim_attributes(sub).get("step", 1.0)
+            if not isinstance(step, (int, float)) or not isfinite(step) or not 0.1 <= step <= 1:
+                step = 1.0
             chargers.append(Charger(
                 identifier=sub.subentry_id,
                 currents=currents, setpoint=_number(self.hass, d[CONF_SETPOINT]),
                 minimum=low, maximum=high, original=snapshot.get("initial_current_a"),
-                active=active,
+                active=active, step=step,
             ))
         return totals, limits, chargers
 
@@ -272,7 +279,9 @@ class LoadController:
         d = sub.data
         if pending.action in ("reduce", "restore", "prepare_restart"):
             value = _number(self.hass, d[CONF_SETPOINT])
-            return value is not None and abs(value - float(pending.target)) <= 0.1
+            step = self._sim_attributes(sub).get("step", 1.0)
+            tolerance = min(0.1, step / 4) if isinstance(step, (int, float)) and 0.1 <= step <= 1 else 0.1
+            return value is not None and abs(value - float(pending.target)) <= tolerance
         state = self.hass.states.get(d[CONF_CONTROL])
         if state is None:
             return False
@@ -498,6 +507,13 @@ class LoadController:
                 continue
             if sid in self.pending:
                 continue
+            sub = next(s for s in self._subs() if s.subentry_id == sid)
+            # A fully charged EV is not a suspended session, even if an old
+            # load-shedding snapshot still says "stopped_by_module".
+            if self._sim_attributes(sub).get("simulator_session_state") == "complete":
+                self.runtime.snapshots.pop(sid, None)
+                changed = True
+                continue
             if not charger.active and not snap.get("stopped_by_module"):
                 self.runtime.snapshots.pop(sid, None)
                 changed = True
@@ -511,17 +527,25 @@ class LoadController:
         if changed:
             await self._persist()
 
-    def _forecast(self, charger, sub):
-        """Conservative per-phase ceiling for a simulator ramp.
+    def _sim_attributes(self, sub):
+        """Use simulator metadata only for an explicitly linked installation."""
+        if not self.entry.data.get("simulator_entry_id"):
+            return {}
+        entity = self.hass.states.get(sub.data[CONF_SETPOINT])
+        return getattr(entity, "attributes", {}) or {}
 
-        Read only the imported station's HA number attributes; installations
-        without metadata continue to use measured currents, never invented phases.
+    def _forecast(self, charger, sub):
+        """Projected physical draw, excluding idle authorizations.
+
+        The simulator's nominal ceiling is known independently of its ±0.2 A
+        meter jitter. Summing max(measurement, ceiling) for every station
+        introduced a positive bias; use nominal values inside that noise
+        band, but retain real draw outside the band during a downward ramp.
         """
         measured = dict(charger.currents)
-        if not charger.active or not self.entry.data.get("simulator_entry_id"):
-            return measured
-        entity = self.hass.states.get(sub.data[CONF_SETPOINT])
-        attrs = getattr(entity, "attributes", {})
+        if not charger.active:
+            return measured  # includes the actual ramp-down, never its setpoint
+        attrs = self._sim_attributes(sub)
         phases = attrs.get("simulator_active_phases")
         demand = attrs.get("simulator_vehicle_demand_a")
         if (not isinstance(phases, (list, tuple)) or not phases
@@ -534,8 +558,19 @@ class LoadController:
         if isinstance(expected, (float, int)) and isfinite(expected) and expected >= 0:
             ceiling = min(ceiling, expected)
         return {p: (None if measured[p] is None else
-                    max(measured[p], ceiling) if p in phases else measured[p])
+                    (measured[p] if measured[p] > ceiling + SIMULATOR_NOISE_A else ceiling)
+                    if p in phases else measured[p])
                 for p in PHASES}
+
+    def _recovery_phases(self, charger, sub, snapshot=None):
+        """Configured phases for a linked simulator; measured phases otherwise."""
+        phases = self._sim_attributes(sub).get("simulator_active_phases")
+        if isinstance(phases, (list, tuple)) and phases and all(p in PHASES for p in phases):
+            return tuple(p for p in PHASES if p in phases)
+        if snapshot is not None:
+            measured = snapshot.get("initial_phase_currents_a") or {}
+            return tuple(p for p in PHASES if (measured.get(p) or 0) > EPS) or PHASES
+        return charger.phases()
 
     def _project(self, totals, chargers, subs):
         """Account for remaining physical effects, not original deltas twice."""
@@ -575,7 +610,6 @@ class LoadController:
                 self._record("overload_persists", total=totals, limits=limits, excess=excess)
                 self._last_overload_report = now
             self._previous_overload = excess
-            self._normal_since = None
         elif not missing and self._previous_overload is not None:
             self._record("overload_cleared", totals=totals)
             self._previous_overload = None
@@ -589,7 +623,16 @@ class LoadController:
         projected_totals, projected = self._project(totals, chargers, subs)
         projected_over = excesses(projected_totals, limits)
         projected_hot = {p for p in PHASES if projected_over[p] > EPS}
-        if hot or projected_hot:
+        simulation = bool(self.entry.data.get("simulator_entry_id"))
+        # At exactly the hard limit, meter noise can repeatedly cross it while
+        # every active station is already at its minimum. Shed enough to return
+        # to a safe nominal target; then reallocate to the preferred mono EVs.
+        # An isolated fluctuation around a *lower* nominal target is not a
+        # reason to reset recovery of otherwise independent, free phases.
+        at_limit = {p for p in hot if simulation and
+                    projected_totals[p] >= limits[p] - 1e-6 and over[p] > SIMULATOR_NOISE_A}
+        control_hot = hot if not simulation else (hot & projected_hot) | at_limit
+        if control_hot or projected_hot:
             self._normal_since = None
             self._next_recovery_at = max(self._next_recovery_at, now + RECOVERY_STABLE_SECONDS)
             # Do not let a post-ack cooldown block an urgent downward action.
@@ -605,11 +648,11 @@ class LoadController:
                 c.setpoint is None or any(x is None for x in c.currents.values()))]
             invalid_ids = {c.identifier for c in invalid}
             reserve = SIMULATION_RESERVE_A if self.entry.data.get("simulator_entry_id") else 0.0
-            planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot else limits[p]
+            planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot | at_limit else limits[p]
                                for p in PHASES}
             plan = plan_reductions(projected_totals, planning_limits, projected,
                                    unavailable_ids=blocked | invalid_ids, allow_stops=True,
-                                   stop_reserve={p: limits[p]-planning_limits[p] for p in PHASES})
+                                   stop_reserve={p: 0.0 for p in PHASES})
             targets = dict(plan.targets)
             actions = []
             by_id = {c.identifier: c for c in chargers}
@@ -663,7 +706,8 @@ class LoadController:
 
         self._residual = None
         if self.pending:
-            self._normal_since = None
+            if any(p.action in ("reduce", "stop") for p in self.pending.values()):
+                self._normal_since = None
             return
         if self._normal_since is None:
             self._normal_since = now
@@ -671,54 +715,87 @@ class LoadController:
         if (now - self._normal_since < RECOVERY_STABLE_SECONDS
                 or now < self._next_recovery_at):
             return
-        ready = [c for c in chargers if now >= self.ready_at.get(c.identifier, 0)]
-        # Recovery reserves existing authorizations, not just transient measured
-        # values. One global increase at most every 10 seconds, with 3 A margin
-        # AFTER the increase. A new overload always interrupts recovery.
-        margin = {p: limits[p] - projected_totals[p] for p in PHASES}
+        ready = [c for c in projected if now >= self.ready_at.get(c.identifier, 0)]
+        # Never reserve consignes for inactive/finished stations. The known
+        # simulator physical forecast already accounts for active ramp/taper;
+        # for physical installations reserve active unmeasured authorizations.
+        margin = {p: 0.0 if p in hot else limits[p] - projected_totals[p] for p in PHASES}
         for c in projected:
             if not c.active or c.setpoint is None:
                 continue
-            state = self.hass.states.get(subs[c.identifier].data[CONF_SETPOINT])
-            if self.entry.data.get("simulator_entry_id") and getattr(state, "attributes", {}).get("simulator_active_phases"):
+            if self._sim_attributes(subs[c.identifier]).get("simulator_active_phases"):
                 continue
             for p in c.phases():
                 margin[p] -= max(0, c.setpoint - (c.currents[p] or 0))
-        for c in sorted(ready, key=lambda c: c.identifier):
-            snap = self.runtime.snapshots.get(c.identifier)
-            if not snap or not snap.get("stopped_by_module") or c.active:
+
+        # Build a recovery round: mono before tri, restart before restoration
+        # within the same connection type. Independent phases may progress in
+        # parallel, but no phase receives more than one upward command per
+        # 10-second round. Large holes left by completed cars are filled in
+        # at most 4 A increments; the last usable amp is still recovered.
+        candidates = []
+        for c in ready:
+            sid = c.identifier
+            sub = subs[sid]
+            snap = self.runtime.snapshots.get(sid)
+            if not snap or c.setpoint is None or any(v is None for v in c.currents.values()):
                 continue
-            if any(v is None or v > EPS for v in c.currents.values()):
+            attrs = self._sim_attributes(sub)
+            if attrs.get("simulator_session_state") == "complete":
                 continue
-            sub = subs[c.identifier]
-            if snap.get("initial_command") != sub.data[CONF_START]:
+            if not c.active:
+                if (not snap.get("stopped_by_module")
+                        or snap.get("initial_command") != sub.data[CONF_START]
+                        or any(v > EPS for v in c.currents.values())):
+                    continue
+                used = self._recovery_phases(c, sub, snap)
+                if not all(margin[p] + 1e-6 >= c.minimum + RECOVERY_HEADROOM_A for p in used):
+                    continue
+                action, target = ("prepare_restart", c.minimum) if abs(c.setpoint - c.minimum) > EPS else ("start", sub.data[CONF_START])
+                candidates.append((len(used), 0, 0, sid, used, action, target, c.minimum))
                 continue
-            phase_currents = snap.get("initial_phase_currents_a") or {}
-            state = self.hass.states.get(sub.data[CONF_SETPOINT])
-            phases = getattr(state, "attributes", {}).get("simulator_active_phases") if self.entry.data.get("simulator_entry_id") else None
-            used = list(phases) if phases and all(p in PHASES for p in phases) else [
-                p for p in PHASES if (phase_currents.get(p) or 0) > EPS]
-            if not used:
-                used = list(PHASES)
-            if c.setpoint is None or not all(margin[p] >= c.minimum + RECOVERY_HEADROOM_A for p in used):
+
+            if c.original is None or c.setpoint + EPS >= min(c.original, c.maximum):
                 continue
-            if abs(c.setpoint - c.minimum) > EPS:
-                await self._issue(sub, "prepare_restart", c.minimum, now)
+            used = self._recovery_phases(c, sub)
+            if not used or not any(c.currents[p] > EPS for p in used):
+                continue
+            # Do not reserve a nonexistent extra draw above a known VE demand.
+            # Below demand, the setpoint delta is a conservative upper bound
+            # even during taper. Respect the advertised control increments.
+            demand = attrs.get("simulator_vehicle_demand_a")
+            if not isinstance(demand, (int, float)) or not isfinite(demand):
+                demand = c.maximum
+            ceiling = min(c.original, c.maximum, c.setpoint + RECOVERY_MAX_STEP_A)
+            spare = min(margin[p] - RECOVERY_HEADROOM_A for p in used)
+            if spare < -EPS:
+                continue
+            headroom = max(0.0, spare)
+            physical_limit = min(c.setpoint, demand) + headroom
+            if physical_limit + 1e-6 >= demand:
+                target = ceiling
             else:
-                await self._issue(sub, "start", sub.data[CONF_START], now)
-            return
-        # Active chargers: restore one amp globally, never past the initial setting.
-        restore = [c for c in ready if c.active and c.original is not None
-                   and c.setpoint is not None and c.phases()
-                   and c.setpoint + EPS < min(c.original, c.maximum)
-                   and all(v is not None for v in c.currents.values())]
-        restore.sort(key=lambda c: (sum(c.currents[p] or 0 for p in PHASES),
-                                    -(c.original - c.setpoint), c.identifier))
-        for c in restore:
-            target = min(c.original, c.maximum, round(c.setpoint + 1, 3))
-            if all(margin[p] >= RECOVERY_HEADROOM_A + target - c.setpoint for p in c.phases()):
-                await self._issue(subs[c.identifier], "restore", target, now)
-                return
+                # Respect the configured setpoint granularity; small residual
+                # capacity becomes usable when the station supports 0.1 A.
+                target = min(ceiling, c.setpoint + max(0, int((headroom + 1e-6) / c.step)) * c.step)
+            target = round(target, 3)
+            if target - c.setpoint <= EPS:
+                continue
+            gain = max(0.0, min(target, demand) - min(c.setpoint, demand))
+            if not all(margin[p] + 1e-6 >= gain + RECOVERY_HEADROOM_A for p in used):
+                continue
+            candidates.append((len(used), 1, -gain, sid, used, "restore", target, gain))
+
+        claimed = set()
+        for _, _, _, sid, used, action, target, gain in sorted(candidates, key=lambda item: item[:4]):
+            if claimed.intersection(used):
+                continue
+            if not all(margin[p] + 1e-6 >= gain + RECOVERY_HEADROOM_A for p in used):
+                continue
+            if await self._issue(subs[sid], action, target, now):
+                claimed.update(used)
+                for p in used:
+                    margin[p] -= gain
 
     async def async_evaluate(self):
         """Catch errors, notify the user, and re-run for coalesced events."""
