@@ -101,7 +101,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
         **{p + "_excess_a": (max(0.0, currents[p] - limits[p])
                             if currents[p] is not None and limits[p] is not None else None)
            for p in PHASES},
-        "recent_regulation_events": list(controller.audit) if include_audit else [],
+        "recent_regulation_events": list(controller.audit)[-300:] if include_audit else [],
         "operational_events": list(controller.dashboard_audit) if include_audit else [],
     }
 

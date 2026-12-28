@@ -2,7 +2,7 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.4 : recherche des entités d’intensité et choix Nombre / Entité pour la limite.**
+**Version 0.5.5 : régulation asymétrique, confirmations physiques et diagnostic.**
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -14,6 +14,26 @@ Intégration personnalisée Home Assistant (HACS) pour répartir le courant disp
 4. Configurer l'installation, puis ajouter chaque borne comme sous-entrée.
 
 Les configurations manuelles et les configurations importées depuis le simulateur sont indépendantes. Une configuration de test ne modifie pas les compteurs ou les bornes physiques.
+
+## Version 0.5.5 — Stabilisation du pilotage
+
+- Anticipation des rampes pour les parkings simulés 0.4.3 : la demande VE, les
+  phases et la cible physique sont lues dans les attributs des entités de consigne.
+  Les installations réelles continuent à utiliser leurs mesures HA.
+- Plan complet, y compris les arrêts nécessaires après épuisement des réductions.
+  Un excès résiduel indique que la capacité disponible ne suffit pas ou que
+  certaines commandes restent en attente.
+- Confirmation de la consigne HA puis vérification du plafond physique
+  réellement demandé, et non de la différence entre les anciennes consignes.
+- Après au moins 15 s stables, une seule action de reprise toutes les 10 s
+  au maximum ; marge de 3 A après la reprise sur les phases utilisées.
+- Journal chronologique, consigne avant/après, différence signée et motif de
+  non-confirmation ; un dépassement par épisode, rappel après 30 s s'il persiste.
+- Le bouton **Télécharger le diagnostic** exporte au format JSON les mesures,
+  seuils, historique (30 min), commandes, confirmations, plans détaillés
+  (4 000 derniers événements) et snapshots de l'installation. Réservé aux
+  administrateurs. Le fichier contient les noms et identifiants des entités ;
+  vérifier son contenu avant de le partager.
 
 ## Version 0.5.4 — Recherche des entités d’intensité
 
@@ -106,11 +126,11 @@ Les limites modifiées depuis le tableau de bord sont enregistrées dans le stoc
 | **Courant total L1, L2, L3** | Trois capteurs HA du courant total *réellement mesuré* sur chaque phase. Ils doivent inclure les bornes. Pour le parking simulé : trois capteurs virtuels du simulateur. |
 | **Entité de limite commune (facultative)** | Source dynamique de la limite par phase ; prioritaire sur les valeurs fixes. |
 | **Seuil maximal L1, L2, L3 (A)** | Courant autorisé par phase ; un dépassement est calculé indépendamment sur chaque phase : `max(0, courant_mesuré - seuil)`. |
-| **Délai de confirmation de réduction (s)** | Délai maximal **sans progrès mesuré** pour une réduction. Défaut **6 s**, plage 1–120 s. La consigne HA ET la réduction physique totale doivent être confirmées, mais le délai est prolongé tant que le courant descend d'au moins 0,5 A entre observations. Une baisse de 8 A peut donc prendre plus de 6 s sans déclencher d'arrêt injustifié. Pendant ce temps, les autres bornes sont pilotées normalement. |
+| **Délai de confirmation de réduction (s)** | Délai maximal **sans progrès mesuré** pour une réduction. Défaut **6 s**, plage 1–120 s. La consigne HA et le plafond physique demandé doivent être confirmés (tolérance de mesure 0,4 A). Le délai est prolongé tant que le courant descend d'au moins 0,5 A, dans une limite absolue de 90 s. Une baisse de 8 A peut donc prendre plus de 6 s sans déclencher d'arrêt injustifié. Pendant ce temps, les autres bornes sont pilotées normalement. |
 | **Intervalle de contrôle (s)** | Vérification périodique même sans nouveau changement d'état. Défaut **1 s**, plage 0,2–30 s. |
-| **Attente après acquittement (s)** | Délai propre à chaque borne avant une **nouvelle modification de sa consigne**, laissant au courant physique le temps d'évoluer. Défaut **1 s**, plage 0–30 s. |
+| **Attente après acquittement (s)** | Délai propre à chaque borne avant une **nouvelle action de reprise**, sans retarder une réduction urgente. Défaut **1 s**, plage 0–30 s. |
 
-Il n'existe **plus de pause globale par ampère**. Le délai de confirmation est propre à chaque borne. Il n'y a **aucun nouvel essai** d'une consigne refusée ou non confirmée : une fois le délai expiré, le module envoie directement la commande d'arrêt de cette borne. La simple mise à jour de la consigne HA ne suffit plus à confirmer une baisse.
+Il n'existe **pas de pause globale pour les baisses**. La reprise est temporisée globalement. Le délai de confirmation est propre à chaque borne. Il n'y a **aucun nouvel essai** d'une consigne refusée ou non confirmée : une fois le délai expiré, le module envoie directement la commande d'arrêt de cette borne. La simple mise à jour de la consigne HA ne suffit plus à confirmer une baisse.
 
 Les capteurs de courant acceptent les valeurs en A, mA et kA (converties en A). Une mesure configurée mais indisponible est considérée comme invalide et non comme un zéro.
 
@@ -141,9 +161,9 @@ Sur événement de capteur ou à chaque intervalle de contrôle, on calcule les 
 2. Repérer les bornes qui consomment sur ces phases, en respectant leur intensité minimale configurable.
 3. Choisir virtuellement la borne qui **consomme le plus** sur une phase en surcharge.
 4. En cas d'**égalité d'intensité**, choisir la borne **la plus proche de sa consigne de départ mémorisée**, c'est-à-dire celle qui a été le moins réduite. Cette règle favorise une borne encore à 8 A (si son vrai minimum permet de la réduire) plutôt qu'une borne initialement à 32 A déjà descendue à 8 A.
-5. Lui retirer **virtuellement 1 A**, et retirer le gain prévu sur toutes les phases sur lesquelles elle consomme (une borne triphasée libère jusqu'à 1 A sur chacune de ses trois phases).
+5. Abaisser la consigne par pas d'environ 1 A effectif (sauter les consignes sans effet physique). Ne déduire que le courant réellement plafonné sur chaque phase.
 6. **Reclasser toutes les bornes** en tenant compte des valeurs projetées, puis refaire un pas virtuel de 1 A jusqu'à compenser tous les dépassements possibles.
-7. Regrouper les pas virtuels : on obtient **une seule consigne finale par borne**. Ce n'est qu'ensuite que toutes les commandes sont envoyées, sans attendre la réponse des autres bornes.
+7. Regrouper les pas virtuels : une seule consigne finale par borne. Si les baisses ne suffisent pas, ajouter les arrêts nécessaires au même plan. Sauvegarder les snapshots en un lot puis envoyer toutes les commandes sans attendre la réponse des autres.
 8. Contrôler les nouvelles consignes **et les courants réellement mesurés**. En cas de non-confirmation après le délai configuré **sans progrès**, envoyer directement **l'arrêt** à la borne, **sans réessai**. Une borne qui continue effectivement à diminuer son courant n'est pas arrêtée uniquement parce qu'une grosse réduction prend plus longtemps.
 9. Recalculer les dépassements réels à la vague suivante ; une réduction encore en attente est prise en compte pour éviter de soustraire deux fois les mêmes ampères.
 
@@ -153,21 +173,21 @@ Sur événement de capteur ou à chaque intervalle de contrôle, on calcule les 
 - Pour **8 A** à récupérer, le reclassement et le départage donnent **16 → 10 A**, **12 → 10 A**, et **10 A inchangé**.
 - Le classement ne répartit donc pas mécaniquement −1 A sur toutes les bornes.
 
-Lorsqu'une borne approche de son minimum, elle cesse d'être éligible aux diminutions. Si aucun nouveau pas n'est possible et que le dépassement persiste, un arrêt peut être ordonné en dernier recours (après prise en compte des commandes déjà en cours).
+Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas. Une surcharge impossible à résorber (consommation hors bornes, équipement indisponible ou commandes en cours) reste explicitement signalée. En simulation, le plan conserve si possible 2 A de réserve sur les phases devant être réduites, sans imposer d'arrêt uniquement pour cette marge.
 
 **Mémorisation :** la consigne initiale, la commande initiale et les courants initiaux sont sauvegardés sur disque **avant toute première réduction effective** et conservés pendant les vagues successives.
 
 ### 3. Restauration progressive
 
-En l'absence de dépassement, lorsque les phases utilisées par une borne disposent de **2 A de marge**, le contrôleur peut remonter sa consigne **de 1 A**. Ordre : **courant mesuré croissant**, puis **réduction cumulée décroissante**.
+Après 15 s sans dépassement mesuré ni anticipé, avec les commandes de délestage confirmées, le contrôleur autorise **une seule action de reprise toutes les 10 s** au plus. Une augmentation est limitée à 1 A et laisse au moins 3 A de marge après application sur chaque phase utilisée. Tout nouveau dépassement interrompt la reprise. Ordre : courant mesuré croissant, puis réduction cumulée décroissante.
 
-Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage, sous réserve de la marge nécessaire pour leur consigne courante ; elles ne doivent pas rester indéfiniment en attente pendant que d'autres bornes remontent.
+Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage, sous réserve de la marge nécessaire pour leur courant minimal ; la consigne est d'abord préparée à ce minimum ; elles ne doivent pas rester indéfiniment en attente pendant que d'autres bornes remontent.
 
 La restauration ne dépasse ni la consigne initiale mémorisée ni le nouveau maximum configuré. Le snapshot est supprimé lorsque la cible restaurable `min(consigne_initiale, nouveau_maximum)` est atteinte, même si le maximum a été réduit entre-temps.
 
 ### 4. Fin de recharge : suppression de la valeur initiale
 
-**Dès qu'une borne reste indiquée comme active mais que ses trois phases mesurent 0 A, les anciennes valeurs mémorisées de charge sont effacées.** Il n'y a plus de recharge à restaurer. L'état absent d'une phase non configurée vaut 0 A ; une phase configurée mais indisponible ne déclenche pas cette suppression.
+**Une borne active à 0 A sans commande en attente ni rampe prévue peut perdre son ancien snapshot.** Il n'y a plus de recharge à restaurer. L'état absent d'une phase non configurée vaut 0 A ; une phase configurée mais indisponible ne déclenche pas cette suppression.
 
 Exception temporaire : une borne que le module vient lui-même de redémarrer peut rester à 0 A pendant sa rampe physique de reprise ; une courte fenêtre de grâce évite d'effacer son état immédiatement. Une borne volontairement arrêtée et non arrêtée par le module perd également son snapshot.
 
@@ -210,11 +230,23 @@ Les événements comprennent notamment :
 - `overload_cleared` : disparition du dépassement ;
 - `error` : défaut interne ou échec de l'arrêt.
 
-La durée de conservation des événements dans le Journal de bord dépend de la configuration du Recorder Home Assistant. Le capteur ne conserve que les 20 derniers événements en attributs ; les informations détaillées existent également dans le log de l'intégration au niveau INFO, lorsqu'il est activé.
+La durée de conservation des événements dans le Journal de bord dépend de la configuration du Recorder Home Assistant. Le capteur ne conserve que les 20 derniers événements en attributs ; les détails des calculs sont conservés dans le fichier de diagnostic et dans le log au niveau DEBUG. Les événements opérationnels restent au niveau INFO.
 
 ## Tests et limites
 
 Lancer `python -m pip install pytest && python -m pytest -q tests`. Le dépôt contient des tests du planner, de l'import du simulateur **et du contrôleur avec un faux runtime HA** (planification itérative, commandes concurrentes, acquittements, arrêt, snapshots, redémarrage, erreurs). Les tests couvrent également le modèle du tableau de bord, les historiques, la validation des commandes manuelles et la priorité des réglages natifs. Un test Chromium vérifie le panneau avec 20 bornes, le journal, les graphiques, les commandes, les installations, les deux langues et la disposition mobile. Les tests sont définis dans `.github/workflows/tests.yml`.
+
+Le test à 20 bornes vérifie le comportement sur 5 minutes simulées, avec rampes
+physiques et variation de la charge hors bornes. Pour la régression croisée
+sur les vrais modèles des deux dépôts (trois graines, 400 s par scénario,
+20 bornes, limite 60 A) :
+
+    CHARGING_SIMULATOR_PATH=../Charging-Station-Simulator python -m pytest -q -s tests/test_paired_simulator.py
+
+Les tests exigent la stabilisation sous le seuil, aucun déclenchement virtuel,
+aucune fausse non-confirmation et une reprise effective. Pour les deux intégrations
+installées dans HA, le smoke-test du simulateur avec TEST_PAIRED_LONG=1
+ajoute un essai à 20 bornes via les vrais services et capteurs.
 
 Pour reproduire le test navigateur : `npm install --no-save playwright@1.56.1 && npx playwright install --with-deps chromium && node tests/test_dashboard_frontend.cjs`.
 

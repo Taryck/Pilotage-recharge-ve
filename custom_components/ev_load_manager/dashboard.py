@@ -1,6 +1,7 @@
 """Admin-only sidebar, live snapshots, incremental history and manual controls."""
 import asyncio
 from datetime import datetime, timedelta, timezone
+from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 import logging
@@ -38,6 +39,7 @@ async def register(hass, entry):
                 websocket_api.async_register_command(hass, manual)
                 websocket_api.async_register_command(hass, configure_sources)
                 websocket_api.async_register_command(hass, configure_limit_source)
+                websocket_api.async_register_command(hass, diagnostics)
                 hass.data[KEY + "_registered"] = True
             await panel_custom.async_register_panel(
                 hass, frontend_url_path=PATH, webcomponent_name=PATH + "-panel",
@@ -186,3 +188,28 @@ async def configure_limit_source(hass, connection, msg):
         options[CONF_LIMIT_REVISION] = uuid4().hex
     hass.config_entries.async_update_entry(entry, options=options)
     connection.send_result(msg["id"])
+
+@websocket_api.websocket_command({
+    vol.Required("type"): DOMAIN + "/diagnostics",
+    vol.Required("entry"): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def diagnostics(hass, connection, msg):
+    entry = hass.data.get(KEY, {}).get(msg["entry"])
+    if entry is None:
+        connection.send_error(msg["id"], "not_found", "Installation unavailable")
+        return
+    controller = entry.runtime_data.controller
+    history_item = hass.data.get(HISTORY_KEY, {}).get(entry.entry_id)
+    data = capture(hass, entry, current_in_amp, include_audit=False)
+    connection.send_result(msg["id"], {
+        "version": VERSION, "exported_at": datetime.now(timezone.utc).isoformat(),
+        "installation": data, "history": history_item[0].read() if history_item else None,
+        "operational_events": list(controller.dashboard_audit),
+        "detailed_events": list(controller.audit),
+        "pending": {sid: asdict(pending) for sid, pending in controller.pending.items()},
+        "settings": {key: controller._options().get(key)
+                     for key in ("ack_timeout", "control_interval", "settle_delay")},
+        "snapshots": entry.runtime_data.snapshots,
+    })

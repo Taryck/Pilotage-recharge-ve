@@ -9,7 +9,7 @@ import ast
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import importlib.util
 import logging
@@ -60,7 +60,7 @@ def controller_class():
     resolver = import_module(pkg.__name__ + ".limits")
     names = {
         "resolve_limits": resolver.resolve_limits, "CONF_LIMIT_ENTITY": "limit_entity",
-        "asyncio": asyncio, "dataclass": dataclass, "timedelta": timedelta,
+        "asyncio": asyncio, "dataclass": dataclass, "replace": replace, "timedelta": timedelta,
         "deque": deque, "datetime": datetime, "timezone": timezone,
         "isfinite": isfinite, "HomeAssistant": object,
         "callback": lambda fn: fn, "_LOGGER": logging.getLogger(__name__),
@@ -80,6 +80,14 @@ def controller_class():
         "async_track_state_change_event": lambda *args: lambda: None,
         "async_track_time_interval": lambda *args: lambda: None,
     }
+    for item in tree.body:
+        if isinstance(item, ast.Assign) and all(isinstance(t, ast.Name) and t.id.isupper() for t in item.targets):
+            try:
+                value = ast.literal_eval(item.value)
+            except ValueError:
+                continue
+            for t in item.targets:
+                names[t.id] = value
     exec(compile(mod, str(ROOT / "controller.py"), "exec"), names)
     return names["LoadController"], names["Pending"]
 
@@ -87,13 +95,16 @@ def controller_class():
 class FakeStates:
     def __init__(self):
         self.values = {}
+        self.attributes = {}
 
     def get(self, name):
         state = self.values.get(name)
-        return SimpleNamespace(state=str(state), attributes={"unit_of_measurement": "A"}) if state is not None else None
+        return SimpleNamespace(state=str(state), attributes=self.attributes.get(name, {"unit_of_measurement": "A"})) if state is not None else None
 
-    def set(self, name, value):
+    def set(self, name, value, attributes=None):
         self.values[name] = value
+        if attributes is not None:
+            self.attributes[name] = attributes
 
 
 class FakeServices:
@@ -188,8 +199,8 @@ def test_reduction_wave_does_not_wait_for_slow_charger():
             "number.charger_0", "number.charger_1", "number.charger_2"
         }
         assert all(6 <= data["value"] < 16 for _, _, data in calls[:3])
-        assert sum(16 - data["value"] for _, _, data in calls[:3]) == 8
-        assert len(store.saved) >= 3  # snapshots persisted BEFORE commands
+        assert sum(14 - data["value"] for _, _, data in calls[:3]) == 8
+        assert len(store.saved) == 1 and len(store.saved[0]["snapshots"]) == 3  # one durable batch before commands
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -252,6 +263,8 @@ def test_restart_priority_prevents_starvation_by_restore():
             "initial_current_a": 20, "initial_command": "Charging",
             "stopped_by_module": False,
         }
+        hass.states.set("number.charger_0", 6)
+        controller._normal_since = asyncio.get_running_loop().time() - 20
         await controller._run_once()
         assert controller.pending["charger_0"].action == "start"
         assert "charger_1" not in controller.pending
@@ -279,7 +292,7 @@ def test_rejects_setpoint_domain_other_than_number():
     asyncio.run(run())
 
 
-def test_finished_active_charge_discards_snapshot_and_pending_action():
+def test_zero_current_during_pending_command_keeps_snapshot_until_ack():
     async def run():
         controller, hass, subs, store, tasks, Pending = setup(1)
         controller.runtime.snapshots["charger_0"] = {
@@ -290,9 +303,9 @@ def test_finished_active_charge_discards_snapshot_and_pending_action():
         hass.states.set("sensor.charger_0_l1", 0)
         _, _, chargers = controller._state()
         await controller._prune_snapshots(chargers)
-        assert controller.runtime.snapshots == {}
-        assert controller.pending == {}
-        assert store.saved[-1]["snapshots"] == {}
+        assert "charger_0" in controller.runtime.snapshots
+        assert "charger_0" in controller.pending
+        assert not store.saved
     asyncio.run(run())
 
 
@@ -388,7 +401,7 @@ def test_physical_response_requires_current_reduction_not_only_setpoint():
         # Consigne HA changed, but the physical current is still 14 A.
         assert not controller._acknowledged(sub, p)
         hass.states.set("sensor.charger_0_l1", 10)
-        assert not controller._acknowledged(sub, p)
+        assert controller._acknowledged(sub, p)
         hass.states.set("sensor.charger_0_l1", 8)
         assert controller._acknowledged(sub, p)
     asyncio.run(run())
@@ -408,9 +421,9 @@ def test_physical_progress_extends_wave_timeout_without_retry():
         hass.states.set("number.charger_0", 10)
         hass.states.set("sensor.charger_0_l1", 12)
         # A physical ramp has begun despite the earlier original deadline.
-        controller._physical_progress(subs["charger_0"], p, 100)
-        assert p.last_progress_at == 100
-        await controller._expire_pending(subs, 100.01)
+        controller._physical_progress(subs["charger_0"], p, 10)
+        assert p.last_progress_at == 10
+        await controller._expire_pending(subs, 10.01)
         assert controller.pending["charger_0"].action == "reduce"
         assert not any(
             event["event"] == "ack_timeout" for event in controller.audit
@@ -418,4 +431,173 @@ def test_physical_progress_extends_wave_timeout_without_retry():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    asyncio.run(run())
+
+
+def test_low_draw_confirms_reduction_and_plan_keeps_true_gain():
+    async def run():
+        controller, hass, subs, store, tasks, Pending = setup(1)
+        hass.states.set("number.charger_0", 37)
+        hass.states.set("sensor.charger_0_l1", 8)
+        p = Pending("reduce", 37, 1, source_setpoint=48,
+                    measured_at_send={"l1": 8, "l2": 0, "l3": 0})
+        assert controller._acknowledged(subs["charger_0"], p)
+        hass.states.set("sensor.charger_0_l1", 38)
+        assert not controller._acknowledged(subs["charger_0"], p)
+    asyncio.run(run())
+
+
+def test_stop_plan_includes_every_necessary_action_and_reports_uncontrollable_load():
+    async def run():
+        controller, hass, subs, store, tasks, _ = setup(3, limit=15)
+        controller._request_evaluation = lambda: None
+        for sid in subs:
+            hass.states.set("number."+sid, 6)
+            hass.states.set("sensor."+sid+"_l1", 6)
+        hass.states.set("sensor.installation_l1", 28)
+        await controller._run_once()
+        plan = next(e for e in controller.audit if e["event"] == "calculation_result")
+        assert len(plan["actions"]) == 3 and all(a["action"] == "stop" for a in plan["actions"])
+        assert plan["remaining"]["l1"] == 0
+        assert all(p.action == "stop" for p in controller.pending.values())
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for sid in subs:
+            hass.states.set("sensor."+sid+"_l1", 0)
+        hass.states.set("sensor.installation_l1", 25)
+        await controller._run_once()
+        assert any(e["event"] == "residual_overload" and e["reason"] == "insufficient_capacity"
+                   for e in controller.audit)
+    asyncio.run(run())
+
+
+def test_repeated_phase_updates_emit_one_overload_and_one_return():
+    async def run():
+        controller, hass, subs, store, tasks, _ = setup(0, limit=60)
+        controller._request_evaluation = lambda: None
+        now = asyncio.get_running_loop().time()
+        for index in range(24):
+            hass.states.set("sensor.installation_"+PHASES[index % 3], 65 + index)
+            await controller._run_once(now+index*.1)
+        assert sum(e["event"] == "overload" for e in controller.audit) == 1
+        for phase in PHASES:
+            hass.states.set("sensor.installation_"+phase, 40)
+        await controller._run_once(now+3)
+        assert sum(e["event"] == "overload_cleared" for e in controller.audit) == 1
+        assert [e["seq"] for e in controller.audit] == sorted(e["seq"] for e in controller.audit)
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_recovery_is_paced_globally_and_interrupted_by_overload():
+    async def run():
+        controller, hass, subs, store, tasks, _ = setup(2, limit=60)
+        controller._request_evaluation = lambda: None
+        for sid in subs:
+            hass.states.set("number."+sid, 8)
+            hass.states.set("sensor."+sid+"_l1", 8)
+            controller.runtime.snapshots[sid] = {"initial_current_a": 16, "initial_command": "Charging"}
+        hass.states.set("sensor.installation_l1", 16)
+        now = asyncio.get_running_loop().time()
+        await controller._run_once(now)
+        await controller._run_once(now+14)
+        assert not controller.pending
+        await controller._run_once(now+15)
+        assert len(controller.pending) == 1
+        await asyncio.gather(*tasks)
+        for index in range(1,10):
+            await controller._run_once(now+15+index)
+        assert sum(e["event"] == "command" and e["action"] == "restore" for e in controller.audit) == 1
+        await controller._run_once(now+25)
+        assert len(controller.pending) == 1
+        await asyncio.gather(*tasks)
+        hass.states.set("sensor.installation_l1", 65)
+        await controller._run_once(now+26)
+        assert any(p.action in ("reduce","stop") for p in controller.pending.values())
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_20_chargers_ramp_and_recovery_with_realistic_delayed_physics():
+    """Deterministic 5-minute regression, with 20 ramping EVs and phase sensors.
+
+    The native HA services acknowledge immediately, actual current moves at
+    1–2 A/s with sensor noise, similar to the independent parking simulator.
+    A large change on the background followed by a drop tests actual overload
+    and real recovery, instead of asserting only that a service was called.
+    """
+    import random
+    async def run():
+        controller, hass, subs, _, tasks, _ = setup(20, limit=60)
+        controller.entry.data.update(simulator_entry_id="test-simulator", ack_timeout=6)
+        controller._request_evaluation = lambda: None
+        rng = random.Random(42)
+        modes = [("l1","l2","l3")]*10 + [("l1",)]*4 + [("l2",)]*3 + [("l3",)]*3
+        demands = [48,40,32,24,16,8,48,40,32,24,16,8,48,40,32,24,16,8,48,40]
+        actual = dict.fromkeys(subs,0.)
+        phases = dict(zip(subs,modes))
+        for (sid, sub), demand in zip(subs.items(), demands):
+            sub.data["max_current"] = 48
+            hass.states.set("number."+sid, demand, {"simulator_active_phases": list(phases[sid]),
+                            "simulator_vehicle_demand_a": demand, "unit_of_measurement": "A"})
+            for phase in PHASES:
+                hass.states.set("sensor."+sid+"_"+phase,0.)
+        now = asyncio.get_running_loop().time()
+        maxima = []
+        overload_samples = 0
+        recovery = []
+        for tick in range(600):
+            age=tick*.5
+            background = dict(zip(PHASES, (8,10,12) if age < 60 or age >= 120 else (28,15,20)))
+            totals = dict(background)
+            for sid in subs:
+                active = hass.states.get("select."+sid).state == "Charging"
+                target = float(hass.states.get("number."+sid).state) if active else 0
+                actual[sid] += min(abs(target-actual[sid]),rng.uniform(1,2)*.5)*(1 if target>actual[sid] else -1)
+                for phase in PHASES:
+                    value = max(0,actual[sid]+rng.uniform(-.2,.2)) if phase in phases[sid] and actual[sid]>0 else 0.
+                    hass.states.set("sensor."+sid+"_"+phase,value)
+                    totals[phase] += value
+            for phase in PHASES:
+                hass.states.set("sensor.installation_"+phase,totals[phase])
+            maxima.append(max(totals.values()))
+            if age > 15 and not 60<=age<75:
+                assert max(totals.values()) <= 60.5, (age, totals)
+            if 60<=age<75 and max(totals.values())>60.5:
+                overload_samples += 1
+            prev = controller._sequence
+            await controller._run_once(now+age)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            tasks.clear()
+            for e in controller.dashboard_audit:
+                if e["seq"]>prev and e["event"]=="command" and e["action"] in ("restore","start","prepare_restart"):
+                    recovery.append(age)
+        journal=list(controller.dashboard_audit)
+        assert overload_samples > 0
+        assert any(e["event"]=="overload_cleared" for e in journal), journal
+        assert any(e["event"]=="command" and e["action"]=="stop" for e in journal)
+        assert any(e["event"]=="command" and e["action"]=="start" for e in journal)
+        assert not any(e["event"]=="ack_timeout" for e in journal)
+        assert len(recovery)>1 and all(b-a>=10 for a,b in zip(recovery,recovery[1:]))
+        assert max(maxima[-100:]) <= 60.5
+        assert max(maxima[-100:]) >= 48, "Stable operation must use available current"
+    asyncio.run(run())
+
+
+def test_new_overload_can_tighten_an_accepted_reduction_without_false_timeout():
+    async def run():
+        controller, hass, subs, _, tasks, Pending = setup(1, limit=30)
+        controller.entry.data["ack_timeout"] = 6
+        controller._request_evaluation = lambda: None
+        hass.states.set("number.charger_0", 12)
+        hass.states.set("sensor.charger_0_l1", 16)
+        hass.states.set("sensor.installation_l1", 39)
+        controller.pending["charger_0"] = Pending("reduce", 12, 0,
+            sending=False, source_setpoint=16, entity_confirmed=True,
+            last_progress_at=1, measured_at_send={"l1":16,"l2":0,"l3":0})
+        await controller._run_once(2)
+        assert controller.pending["charger_0"].action == "reduce"
+        assert controller.pending["charger_0"].target == 7
+        assert any(e["event"] == "command_superseded" for e in controller.audit)
+        assert not any(e["event"] == "ack_timeout" for e in controller.audit)
+        await asyncio.gather(*tasks)
     asyncio.run(run())
