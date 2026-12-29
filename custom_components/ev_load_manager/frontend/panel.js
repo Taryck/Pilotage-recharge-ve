@@ -1,6 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
-const VERSION = "0.5.9";
+const VERSION = "0.5.10";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
@@ -24,14 +24,14 @@ const WORDS = {
     control:"Commande", start:"Marche", stop:"Arrêt", notConfigured:"Non configurée", none:"Aucune borne configurée.",
     empty:"Aucune installation configurée.", loading:"Chargement du tableau de bord…", disconnected:"Impossible de charger le tableau de bord.",
     savedLimit:"Limite enregistrée. Régulation relancée.", sent:"Commande transmise. Confirmation affichée dans le journal.",
-    invalid_value:"Saisir une valeur numérique valide.", invalid_limit:"Limite autorisée : 0,1 à 10 000 A.",
+    invalid_value:"Saisir une valeur numérique valide.", invalid_limit:"Limite autorisée : 1 à 10 000 A (ampères entiers).",
     invalid_setpoint:"Consigne hors limites configurées.", pending:"Une commande est déjà en attente.",
     not_found:"Installation ou borne introuvable.", invalid:"La commande n'a pas pu être appliquée.",
     unknown:"Événement", reduction_policy_error:"Stratégie personnalisée refusée · stratégie équilibrée utilisée", calculation_start:"Calcul de correction", calculation_step:"Étape virtuelle",
     calculation_result:"Plan de correction", manual_limit:"Limite modifiée", manual_setpoint:"Consigne manuelle",
     commandEvent:"Commande envoyée", acknowledged:"Commande confirmée", ack_timeout:"Commande non confirmée",
     overloadEvent:"Seuil dépassé", overload_cleared:"Retour à la normale", error:"Erreur de régulation",
-    physical_progress:"Courant en baisse", reduce:"Réduction", restore:"Augmentation",
+    physical_progress:"Variation physique du courant", reduce:"Réduction", restore:"Augmentation",
     prepare_restart:"Préparation reprise", startAction:"Redémarrage", stopAction:"Arrêt",
     minutes:"min", second:"s", remaining:"Excès résiduel", operation:"Actions correctives",
     diagnostic:"Télécharger le diagnostic", overload_persists:"Dépassement persistant",
@@ -61,14 +61,14 @@ const WORDS = {
     control:"Control", start:"Start", stop:"Stop", notConfigured:"Not configured", none:"No chargers configured.",
     empty:"No installation configured.", loading:"Loading dashboard…", disconnected:"Could not load the dashboard.",
     savedLimit:"Limit saved. Regulation requested.", sent:"Command submitted. See the journal for confirmation.",
-    invalid_value:"Enter a valid numeric value.", invalid_limit:"Allowed limit: 0.1 to 10,000 A.",
+    invalid_value:"Enter a valid numeric value.", invalid_limit:"Allowed limit: 1 to 10,000 A (whole amperes).",
     invalid_setpoint:"Setpoint outside configured limits.", pending:"A command is already pending.",
     not_found:"Installation or charger not found.", invalid:"The command could not be applied.",
     unknown:"Event", reduction_policy_error:"Custom strategy rejected · balanced strategy used", calculation_start:"Correction calculation", calculation_step:"Virtual step",
     calculation_result:"Correction plan", manual_limit:"Limit changed", manual_setpoint:"Manual setpoint",
     commandEvent:"Command sent", acknowledged:"Command confirmed", ack_timeout:"Command not confirmed",
     overloadEvent:"Limit exceeded", overload_cleared:"Overload cleared", error:"Regulation error",
-    physical_progress:"Current decreasing", reduce:"Reduction", restore:"Increase",
+    physical_progress:"Physical current changing", reduce:"Reduction", restore:"Increase",
     prepare_restart:"Prepare restart", startAction:"Restart", stopAction:"Stop",
     minutes:"min", second:"s", remaining:"Residual excess", operation:"Corrective actions",
     diagnostic:"Download diagnostics", overload_persists:"Persistent overload",
@@ -416,7 +416,7 @@ class Dashboard extends HTMLElement {
   setNotice(text,error=false) {this.notice.textContent=text;this.notice.classList.toggle("error",error);}
   makeEditor(parent,kind,target,min,max,label) {
     const box=node(parent,"div","","edit");
-    const input=node(box,"input");input.type="number";input.step=kind==="setpoint"?"1":"any";input.min=kind==="setpoint"?Math.ceil(min):min;input.max=kind==="setpoint"?Math.floor(max):max;input.required=true;
+    const input=node(box,"input");input.type="number";input.step="1";input.min=kind==="setpoint"?Math.ceil(min):min;input.max=kind==="setpoint"?Math.floor(max):max;input.required=true;
     input.setAttribute("aria-label",label);node(box,"span","A","unit");
     const editor={input,kind,target,dirty:false,current:null,locked:false};
     editor.button=this.button(box,this.t("apply"),()=>this.apply(editor));
@@ -665,7 +665,7 @@ class Dashboard extends HTMLElement {
     const scales={A:1,mA:.001,kA:1000};
     const limitNumber=nativeControl(valueRow,"ha-selector",{
       hass:this._hass,label:this.t("commonLimit"),value:undefined,disabled:true,required:true,
-      selector:{number:{mode:"box",min:.1,max:10000,step:"any",unit_of_measurement:"A"}},
+      selector:{number:{mode:"box",min:1,max:10000,step:1,unit_of_measurement:"A"}},
     },value=>{limitNumber.value=value;this.view.numericDirty=true;this.renderLimitConfig(this.view.entry);},messages);
     limitNumber.host.classList.add("limit-number");
     const limitUnit=nativeControl(valueRow,"ha-selector",{
@@ -690,7 +690,7 @@ class Dashboard extends HTMLElement {
       const m=node(metric,"div","","meter");const bar=node(m,"span");
       const margin=node(metric,"small");
       const editLabel=node(metric,"div","","edit-label");editLabel.textContent=this.t("threshold")+" (A)";
-      const editor=this.makeEditor(metric,"limit",p,.1,10000,this.t("threshold")+" "+p.toUpperCase()+" (A)");
+      const editor=this.makeEditor(metric,"limit",p,1,10000,this.t("threshold")+" "+p.toUpperCase()+" (A)");
       phaseCards[p]={metric,status,current,limit,bar,margin,editor};
     }
     const utilization=node(metrics,"section","","card metric efficiency");
@@ -754,7 +754,7 @@ class Dashboard extends HTMLElement {
       card.status.textContent=this.t(!available?"unavailable":over?"overload":"normal");
       card.status.className="status "+(!available?"":over?"bad":"good");
       card.current.textContent=this.amps(total);
-      card.limit.textContent="/ "+this.amps(limit);
+      card.limit.textContent="/ "+this.amps(limit,0);
       card.bar.style.width=(available?Math.max(0,Math.min(100,total/limit*100)):0)+"%";
       card.margin.textContent=available?this.t(over?"excess":"margin")+" : "+this.amps(Math.abs(limit-total)):"—";
       this.setEditor(card.editor,limit,!!entry.limit_entity);
@@ -861,13 +861,13 @@ class Dashboard extends HTMLElement {
     const scale={A:1,mA:.001,kA:1000}[v.limitUnit.value];
     if(v.numericSelectorUnit!==v.limitUnit.value){
       v.numericSelectorUnit=v.limitUnit.value;
-      v.limitNumber.setProps({selector:{number:{mode:"box",min:.1/scale,max:10000/scale,step:"any",unit_of_measurement:v.limitUnit.value}}});
+      v.limitNumber.setProps({selector:{number:{mode:"box",min:1/scale,max:10000/scale,step:1/scale,unit_of_measurement:v.limitUnit.value}}});
     }
     if(!v.numericDirty)v.limitNumber.value=finite(common)?Number((common/scale).toPrecision(12)):undefined;
     v.limitNumber.setProps({hass:this._hass,disabled:busy,helper:finite(common)?"":this.t("limitMixed")});
     v.limitUnit.setProps({hass:this._hass,disabled:busy});
-    const value=v.limitNumber.value*scale;
-    const valid=finite(value)&&value>=.1&&value<=10000;
+    const value=Number((v.limitNumber.value*scale).toPrecision(12));
+    const valid=finite(value)&&value>=1&&value<=10000&&Number.isInteger(value);
     const numberChanged=v.numericDirty&&valid&&(!finite(common)||value!==common);
     v.limitSave.textContent=numeric?this.t("apply"):this.t("saveLimitSource");
     v.limitSave.disabled=busy||(numeric
@@ -882,7 +882,7 @@ class Dashboard extends HTMLElement {
     if(this.applying||v.limitSave.disabled)return;
     const numeric=v.limitMode==="number";
     const entity=numeric?null:v.limitSelect.value;
-    const value=v.limitNumber.value*{A:1,mA:.001,kA:1000}[v.limitUnit.value];
+    const value=Number((v.limitNumber.value*{A:1,mA:.001,kA:1000}[v.limitUnit.value]).toPrecision(12));
     const command=numeric&&!v.entry.limit_entity
       ? {type:DOMAIN+"/manual",entry:v.id,kind:"limit",target:"all",value}
       : {type:DOMAIN+"/configure_limit_source",entry:v.id,entity,...(numeric&&v.numericDirty?{fixed_value_a:value}:{})};

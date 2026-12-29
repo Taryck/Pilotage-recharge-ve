@@ -499,7 +499,8 @@ def test_recovery_is_paced_globally_and_interrupted_by_overload():
             hass.states.set("sensor."+sid+"_l1", 8)
             controller.runtime.snapshots[sid] = {"initial_current_a": 16, "initial_command": "Charging"}
         hass.states.set("sensor.installation_l1", 16)
-        now = asyncio.get_running_loop().time()
+        # This fractional timestamp crosses a floating-point boundary at +15 s.
+        now = 123.123
         await controller._run_once(now)
         await controller._run_once(now+14)
         assert not controller.pending
@@ -563,7 +564,7 @@ def test_20_chargers_ramp_and_recovery_with_realistic_delayed_physics():
                 hass.states.set("sensor.installation_"+phase,totals[phase])
             maxima.append(max(totals.values()))
             if age > 15 and not 60<=age<75:
-                assert max(totals.values()) <= 60.5, (age, totals)
+                assert max(totals.values()) <= 60, (age, totals)
             if 60<=age<75 and max(totals.values())>60.5:
                 overload_samples += 1
             prev = controller._sequence
@@ -583,7 +584,7 @@ def test_20_chargers_ramp_and_recovery_with_realistic_delayed_physics():
         assert not any(e["event"]=="ack_timeout" for e in journal)
         rounds = sorted(set(recovery))
         assert len(rounds)>1 and all(b-a>=10 for a,b in zip(rounds,rounds[1:]))
-        assert max(maxima[-100:]) <= 60.5
+        assert max(maxima[-100:]) <= 60
         assert max(maxima[-100:]) >= 48, "Stable operation must use available current"
     asyncio.run(run())
 
@@ -774,4 +775,136 @@ def test_sudden_overload_interrupts_stability_wait_immediately():
         assert controller.pending["charger_0"].action=="reduce"
         assert "charger_1" not in controller.pending
         await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_pending_sufficient_reduction_does_not_call_strategy_until_sudden_projected_overload():
+    async def run():
+        controller,hass,subs,_,tasks,Pending=setup(1,limit=60)
+        controller.entry.data["ack_timeout"]=6
+        controller._request_evaluation=lambda: None
+        async def executor(fn,*args):
+            return fn(*args)
+        hass.async_add_executor_job=executor
+        called=[]
+        controller.reduction_policy=lambda context: called.append(context) or {}
+        hass.states.set("number.charger_0",10)
+        hass.states.set("sensor.charger_0_l1",16)
+        hass.states.set("sensor.installation_l1",65)
+        controller.pending["charger_0"]=Pending("reduce",10,0,source_setpoint=16,
+            entity_confirmed=True,last_progress_at=0, measured_at_send={"l1":16,"l2":0,"l3":0})
+        # Actual 65, forecast 59: correction already sufficient.
+        await controller._run_once(1)
+        assert not called and controller.pending["charger_0"].target == 10
+        # A new +1.1 A load makes forecast 60.1. No overshoot tolerance.
+        hass.states.set("sensor.installation_l1",66.1)
+        await controller._run_once(2)
+        assert len(called)==1
+        assert called[0]["phases"]["l1"]["currents_a"] == pytest.approx(60.1)
+        assert called[0]["phases"]["l1"]["reduce_a"] == 1
+        assert controller.pending["charger_0"].target == 9
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_no_upward_command_until_previous_physical_rise_confirmed_and_stable():
+    async def run():
+        controller,hass,subs,_,tasks,_=setup(2,limit=60)
+        controller.entry.data["ack_timeout"]=6
+        controller._request_evaluation=lambda: None
+        async def executor(fn,*args):
+            return fn(*args)
+        hass.async_add_executor_job=executor
+        called=[]
+        controller.reduction_policy=lambda context: called.append(context) or {}
+        # Independent mono L1 and L2, both bridged.
+        for sid,p in zip(subs,("l1","l2")):
+            hass.states.set("number."+sid,8)
+            for phase in PHASES:
+                hass.states.set("sensor."+sid+"_"+phase,8 if p==phase else 0)
+            controller.runtime.snapshots[sid]={"initial_current_a":24,"initial_command":"Charging"}
+            hass.states.set("sensor.installation_"+p,10)
+        # One accepted increase has not yet reached the vehicle.
+        await controller._issue(subs["charger_0"],"restore",16,0)
+        await asyncio.gather(*tasks)
+        tasks.clear()
+        await controller._run_once(1)
+        assert controller.pending["charger_0"].entity_confirmed
+        assert not called and "charger_1" not in controller.pending
+        hass.states.set("sensor.charger_0_l1",12)
+        hass.states.set("sensor.installation_l1",14)
+        await controller._run_once(4)
+        assert not called and controller.pending
+        hass.states.set("sensor.charger_0_l1",16)
+        hass.states.set("sensor.installation_l1",18)
+        await controller._run_once(8)
+        assert not controller.pending and not called
+        await controller._run_once(22)
+        assert not called
+        await controller._run_once(23)
+        assert len(called)==1 and controller.pending
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_failed_recovery_is_not_retried_until_cumulative_one_amp_change():
+    async def run():
+        controller,hass,subs,_,tasks,_=setup(1,limit=60)
+        controller._request_evaluation=lambda: None
+        async def executor(fn,*args):
+            return fn(*args)
+        hass.async_add_executor_job=executor
+        called=[]
+        controller.reduction_policy=lambda context: called.append(context) or {}
+        # L1 at the limit: a tri cannot increase although L2/L3 have margin.
+        hass.states.set("number.charger_0",8)
+        for p in PHASES:
+            hass.states.set("sensor.charger_0_"+p,8)
+            hass.states.set("sensor.installation_"+p,60 if p=="l1" else 20)
+        controller.runtime.snapshots["charger_0"]={"initial_current_a":24,"initial_command":"Charging"}
+        await controller._run_once(0)
+        await controller._run_once(15)
+        assert len(called)==1 and not controller.pending
+        for now,total in [(16,20.2),(17,20.9),(18,19.5),(19,20.999)]:
+            hass.states.set("sensor.installation_l2",total)
+            await controller._run_once(now)
+        assert len(called)==1
+        hass.states.set("sensor.installation_l2",21)
+        await controller._run_once(20)
+        assert len(called)==2
+        # A genuine overload never waits for the 1 A change threshold.
+        hass.states.set("sensor.installation_l1",60.01)
+        await controller._run_once(21)
+        assert len(called)==3 and controller.pending["charger_0"].target==7
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_simulated_small_real_overload_is_never_hidden_by_forecast():
+    async def run():
+        controller,hass,subs,_,tasks,_=setup(1,limit=60)
+        controller.entry.data.update(simulator_entry_id="test-simulator",ack_timeout=6)
+        controller._request_evaluation=lambda: None
+        hass.states.set("number.charger_0",16,{"simulator_active_phases":["l1"],
+                         "simulator_vehicle_demand_a":16,"unit_of_measurement":"A"})
+        hass.states.set("sensor.charger_0_l1",16.1)
+        hass.states.set("sensor.installation_l1",60.01)
+        await controller._run_once(0)
+        assert controller.pending["charger_0"].target==15
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_manual_increase_on_inactive_borne_acknowledges_no_physical_load():
+    async def run():
+        controller,hass,subs,_,tasks,_=setup(1,limit=60)
+        controller._request_evaluation=lambda: None
+        hass.states.set("select.charger_0","Stopped")
+        hass.states.set("sensor.charger_0_l1",0)
+        hass.states.set("sensor.installation_l1",2)
+        await controller._issue(subs["charger_0"],"restore",20,0)
+        await asyncio.gather(*tasks)
+        await controller._run_once(1)
+        assert not controller.pending
+        assert not any(e["event"]=="ack_timeout" for e in controller.audit)
     asyncio.run(run())

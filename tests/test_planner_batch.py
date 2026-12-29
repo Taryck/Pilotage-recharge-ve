@@ -184,23 +184,24 @@ def test_custom_plan_is_atomic_and_cannot_override_safety():
                     proposal=proposal,unavailable_ids=frozenset({"b"}))
 
 
-def test_context_exposes_all_chargers_actual_and_forecast_and_phase_budgets():
+def test_context_exposes_single_current_set_and_integer_phase_budgets():
     from dataclasses import replace
-    a = charger("a", 16, original=24,mode="tri")
+    a = charger("a",16,original=24,mode="tri")
     b = replace(charger("b",0),active=False)
-    context = planner.regulation_context(totals=totals(l1=65,l2=50,l3=40),
-        projected_totals=totals(l1=61,l2=46,l3=36), limits=limits(l1=60,l2=60,l3=60),
-        planning_limits=limits(l1=59.3,l2=60,l3=60),
-        chargers=[a,b],projected=[replace(a,currents=dict.fromkeys(planner.PHASES,12)),b],
+    context = planner.regulation_context(
+        projected_totals=totals(l1=60.1,l2=59.1,l3=58.9), limits=limits(l1=60,l2=60,l3=60),
+        projected=[replace(a,currents=dict.fromkeys(planner.PHASES,12)),b],
         unavailable_ids={"a"}, names={"a":"Alpha","b":"Beta"},
-        )
-    assert context["api_version"]==2
-    assert context["phases"]["l1"]["measured_a"]==65
-    assert abs(context["phases"]["l1"]["reduce_a"]-1.7)<1e-6
-    assert abs(context["phases"]["l2"]["available_a"]-13.3)<1e-6
+        topology={"b":("l2",)})
+    assert context["api_version"]==1
+    assert context["phases"]["l1"] == {"currents_a":60.1,"limit_a":60,"reduce_a":1,"available_a":0}
+    assert context["phases"]["l2"]["available_a"]==0
+    assert context["phases"]["l3"]["available_a"]==1
+    assert all(type(context["phases"][p][k]) is int for p in planner.PHASES for k in ("limit_a","reduce_a","available_a"))
     assert context["chargers"][0]["memorized_a"]==24
-    assert context["chargers"][0]["currents_a"]["l1"]==16
-    assert context["chargers"][0]["projected_a"]["l1"]==12
-    assert "pending" not in context["chargers"][0]
+    assert context["chargers"][0]["currents_a"]==dict.fromkeys(planner.PHASES,12.)
+    assert type(context["chargers"][0]["currents_a"]["l1"]) is float
+    assert context["chargers"][1]["phases"]==["l2"]
+    assert all("projected_a" not in c and "pending" not in c for c in context["chargers"])
     assert "installation" not in context and "mode" not in context
     assert not any(c["editable"] for c in context["chargers"])

@@ -293,7 +293,7 @@ async def run(directory, port):
                 fractional = await request(admin, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"setpoint","target":sub.subentry_id,"value":12.3},51)
                 assert not fractional["success"]
                 # Editable administrator policy through the backed-up catalogue.
-                source='{# title: Smoke test\ndescription: Deliberately lower current for verification. #}\n{% set c=chargers[0] %}{{ dict([(c.id,7)]) | tojson if c.editable and c.setpoint_a > 7 and c.projected_a.l1 > 7 else "{}" }}'
+                source='{# title: Smoke test\ndescription: Deliberately lower current for verification. #}\n{% set c=chargers[0] %}{{ dict([(c.id,7)]) | tojson if c.editable and c.setpoint_a > 7 and c.currents_a.l1 > 7 else "{}" }}'
                 old_runtime=entry.runtime_data
                 upload=await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,
                                                "action":"upload","name":"smoke","source":source},59)

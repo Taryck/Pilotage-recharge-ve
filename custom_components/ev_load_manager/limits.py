@@ -1,5 +1,5 @@
 """One authoritative current limit configuration for the whole installation."""
-from math import isfinite
+from math import floor, isfinite
 
 from .const import PHASES, CONF_THRESHOLD_PREFIX, CONF_LIMIT_ENTITY
 
@@ -7,7 +7,7 @@ from .const import PHASES, CONF_THRESHOLD_PREFIX, CONF_LIMIT_ENTITY
 def valid_limit(value):
     try:
         value = float(value)
-        return value if isfinite(value) and 0.1 <= value <= 10000 else None
+        return floor(value) if isfinite(value) and 0.1 <= value <= 10000 else None
     except (TypeError, ValueError):
         return None
 

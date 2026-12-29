@@ -47,7 +47,7 @@ def _setpoint_selector():
 
 def _threshold_selector():
     return selector.NumberSelector(
-        selector.NumberSelectorConfig(min=0.1, max=10000, step=0.1, mode="box", unit_of_measurement="A")
+        selector.NumberSelectorConfig(min=1, max=10000, step=1, mode="box", unit_of_measurement="A")
     )
 
 
@@ -69,7 +69,8 @@ def _finite_number(value):
 
 def _valid_thresholds(values):
     return all(isfinite(float(values[CONF_THRESHOLD_PREFIX + p]))
-               and 0.1 <= float(values[CONF_THRESHOLD_PREFIX + p]) <= 10000
+               and float(values[CONF_THRESHOLD_PREFIX + p]).is_integer()
+               and 1 <= float(values[CONF_THRESHOLD_PREFIX + p]) <= 10000
                for p in PHASES)
 
 

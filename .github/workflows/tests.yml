@@ -16,7 +16,15 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install pytest Jinja2==3.1.6
       - run: python -m compileall -q custom_components tests
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Taryck/Charging-Station-Simulator
+          ref: cbe2c858e7bc32dce1554c652ec9136e9c81be8c
+          path: paired-simulator
+          persist-credentials: false
       - run: python -m pytest -q tests
+        env:
+          CHARGING_SIMULATOR_PATH: ${{ github.workspace }}/paired-simulator
   browser:
     runs-on: ubuntu-24.04
     steps:

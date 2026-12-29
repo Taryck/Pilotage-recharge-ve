@@ -115,7 +115,7 @@ def test_paired_20_chargers_stable_after_perturbations(seed, sparse):
             recorded.append((age,totals))
             assert not parking.tripped, (age,totals)
             if age>15 and not 60<=age<75:
-                assert max(totals.values())<=60.5,(age,totals)
+                assert max(totals.values())<=60,(age,totals)
         events=list(controller.dashboard_audit)
         assert not any(e["event"] in ("ack_timeout","command_error") for e in events), events
         assert any(e["event"]=="overload" for e in events)

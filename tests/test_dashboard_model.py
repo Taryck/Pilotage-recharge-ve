@@ -199,7 +199,7 @@ def test_common_limit_entity_is_authoritative_and_fixed_can_be_restored():
             await c._run_once()
             assert not c.pending
         hass.states.set("sensor.shared_limit", 57.5)
-        assert c._state()[1]["l3"] == 57.5
+        assert c._state()[1]["l3"] == 57
         entry.options["limit_entity"] = None
         assert c._state()[1] == dict.fromkeys(("l1", "l2", "l3"), 60)
         await c.async_stop()
@@ -223,3 +223,13 @@ def test_phase_label_uses_measurements_not_configuration():
     assert model.connection_label({"l1":0,"l2":0,"l3":0}) is None
     assert model.connection_label({"l1":9,"l2":None,"l3":0}) is None
     assert model.connection_label({"l1":9,"l2":0,"l3":9}) == "L1 / L3"
+
+
+def test_fractional_fixed_limit_is_rejected_not_rounded_up():
+    async def run():
+        c,hass,entry,*_=runtime(limit=60)
+        with pytest.raises(model.CommandError) as err:
+            await model.apply_manual(hass,entry,"limit","all",59.9,read_current)
+        assert err.value.code == "invalid_limit"
+        assert not c.manual_limits
+    asyncio.run(run())

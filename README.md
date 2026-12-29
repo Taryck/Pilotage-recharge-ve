@@ -2,11 +2,19 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.9 — catalogue de stratégies, baisse et remontée modulaires.**
+**Version 0.5.10 — limite stricte, contrat Jinja à un seul jeu de courants.**
 
 Documentation : [Architecture](ARCHITECTURE.md) · [Contrat et exemples de stratégies](STRATEGIES.md).
 
-## Version 0.5.9
+## Version 0.5.10
+
+- Contrat JSON v1 : uniquement `currents_a` (courants effectifs décimaux), limites et consignes entières ; réduction arrondie au supérieur et marge à l'inférieur. Aucun `target_a` séparé, ni indicateurs redondants de reprise/redémarrage : les conditions internes sont vérifiées par le moteur.
+- Limite stricte déjà fournie par l'utilisateur ; aucune marge de dépassement, aucune réserve fixe de 0,7 A. Cible : entre limite − 1 A et limite lorsque matériellement possible.
+- Pas de remontée pendant une commande ou une rampe en attente ; dépassement prévisionnel traité immédiatement. Confirmation physique des hausses et des baisses.
+- En absence d'augmentation possible, pas de nouveau rendu Jinja avant une variation cumulée d'au moins 1 A ou un changement significatif de configuration/état.
+- [STRATEGIES.md](STRATEGIES.md) : contrat et guide complet de création, exemples, tests ; [ARCHITECTURE.md](ARCHITECTURE.md) : cinématique de décision et confirmations.
+
+## Version 0.5.9 (historique)
 
 - Plusieurs stratégies Jinja importables depuis Paramétrage, une active par installation ; deux exemples protégés, sélectionnables et téléchargeables ; titre et description documentés.
 - Contrat v2 sans mode global : réduction et remontée simultanées par phase ; filtrage individuel des propositions, complément équilibré Python, contrôle cumulatif des hausses.
@@ -247,17 +255,17 @@ Sur événement de capteur ou à chaque intervalle de contrôle, on calcule les 
 - Pour **8 A** à récupérer, le reclassement et le départage donnent **16 → 10 A**, **12 → 10 A**, et **10 A inchangé**.
 - Le classement ne répartit donc pas mécaniquement −1 A sur toutes les bornes.
 
-Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas. Une surcharge impossible à résorber (consommation hors bornes, équipement indisponible ou commandes en cours) reste explicitement signalée. En simulation, le plan vise une réserve de 0,7 A sur les phases surchargées.
+Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas. Une surcharge impossible à résorber (consommation hors bornes, équipement indisponible ou commandes en cours) reste explicitement signalée. Depuis la 0.5.10, la limite entière est la seule cible de correction, sans réserve fixe de 0,7 A.
 
 **Mémorisation :** la consigne initiale, la commande initiale et les courants initiaux sont sauvegardés sur disque **avant toute première réduction effective** et conservés pendant les vagues successives.
 
 ### 2 bis. Personnaliser la stratégie de pilotage
 
-Consulter [STRATEGIES.md](STRATEGIES.md) pour le catalogue, le contrat JSON v2, les deux Jinja, les contrôles de sortie et le banc de tests hors ligne. Les trois phases sont traitées dans un seul instantané ; le moteur de repli complète les décisions et conserve les contrôles de sécurité. Les stratégies sont incluses dans les sauvegardes de la configuration HA. L’ancien fichier global de la 0.5.8 n’est plus utilisé.
+Consulter [STRATEGIES.md](STRATEGIES.md) pour le catalogue, le contrat JSON v1, les deux Jinja, les contrôles de sortie et le banc de tests hors ligne. Les trois phases sont traitées dans un seul instantané ; le moteur de repli complète les décisions et conserve les contrôles de sécurité. Les stratégies sont incluses dans les sauvegardes de la configuration HA. L’ancien fichier global de la 0.5.8 n’est plus utilisé.
 
 ### 3. Restauration progressive
 
-Après le délai de stabilité (15 s par défaut, réglable), avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Si une marge importante existe, une hausse peut porter le courant total à 80 % de la limite sur la phase la plus contraignante ; ensuite les hausses sont limitées à 4 A. La réserve de 0,7 A reste applicable. La reprise favorise les consignes les plus faibles ; à égalité, les monophasées utilisent en priorité les marges indépendantes. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
+Après le délai de stabilité (15 s par défaut, réglable), avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Si une marge importante existe, une hausse peut porter le courant total à 80 % de la limite sur la phase la plus contraignante ; ensuite les hausses sont limitées à 4 A. Depuis la 0.5.10, une remontée exige une marge d’au moins 1 A et la stabilisation physique des commandes précédentes. La reprise favorise les consignes les plus faibles ; à égalité, les monophasées utilisent en priorité les marges indépendantes. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
 
 Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage avant les autres augmentations, sous réserve de marge pour leur courant minimal. La consigne est d'abord préparée à ce minimum. Une borne terminée n'est pas redémarrée.
 
