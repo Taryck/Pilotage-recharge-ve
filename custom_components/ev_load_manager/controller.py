@@ -23,7 +23,7 @@ from .const import (
     DEFAULT_ACK_TIMEOUT, DEFAULT_CONTROL_INTERVAL, DEFAULT_SETTLE_DELAY,
 )
 from .limits import resolve_limits
-from .planner import Charger, excesses, plan_reductions, reduction_context
+from .planner import Charger, excesses, regulation_context, RecoveryCandidate, plan_adjustments
 from .sensor import current_in_amp
 from .phase_config import simulator_charger_matches
 
@@ -95,6 +95,7 @@ class LoadController:
         self._previous_overload = None
         self._last_overload_report = 0.0
         self._normal_since: float | None = None
+        self._phase_normal_since = {}
         self._next_recovery_at = 0.0
         self._residual = None
         self._last_residual_report = 0.0
@@ -110,6 +111,10 @@ class LoadController:
 
     def _setting(self, key, default):
         return self._options().get(key, default)
+
+    def _recovery_delay(self):
+        value = self._setting("recovery_stable_seconds", RECOVERY_STABLE_SECONDS)
+        return float(value) if isinstance(value, (int, float)) and isfinite(value) and 0 <= value <= 300 else RECOVERY_STABLE_SECONDS
 
     def _subs(self):
         return [s for s in self.entry.subentries.values()
@@ -629,11 +634,55 @@ class LoadController:
                 target = float(pending.target) if pending.action == "reduce" else 0.0
                 forecast = {p: min(v, target) if v is not None else None
                             for p, v in forecast.items()}
+            elif pending and pending.action in ("restore", "start"):
+                # Reserve an already commanded increase even before the
+                # entity or the real vehicle has responded. Never double-add
+                # current already measured or counted in the forecast.
+                target = float(pending.target) if pending.action == "restore" else c.setpoint
+                if target is not None:
+                    used = self._recovery_phases(c, subs[c.identifier],
+                        self.runtime.snapshots.get(c.identifier)) or PHASES
+                    demand = self._sim_attributes(subs[c.identifier]).get("simulator_vehicle_demand_a")
+                    if isinstance(demand, (int, float)) and isfinite(demand):
+                        target = min(target, demand)
+                    forecast = {p: max(v, target) if v is not None and p in used else v
+                                for p, v in forecast.items()}
             for p in PHASES:
                 if forecast[p] is not None and c.currents[p] is not None:
                     projected_totals[p] += forecast[p] - c.currents[p]
             projected_chargers.append(replace(c, currents=forecast))
         return {p: max(0.0, v) for p,v in projected_totals.items()}, projected_chargers
+
+    def _strategy_context(self, totals, projected_totals, limits, planning_limits,
+                          chargers, projected, subs, blocked=(), candidates=()):
+        return regulation_context(
+            totals=totals, projected_totals=projected_totals, limits=limits,
+            planning_limits=planning_limits, chargers=chargers, projected=projected,
+            unavailable_ids=blocked, names={sid: sub.title for sid, sub in subs.items()},
+            candidates=candidates)
+
+    async def _strategy_proposal(self, context):
+        if self.reduction_policy is None:
+            return None
+        try:
+            result = await asyncio.wait_for(
+                self.hass.async_add_executor_job(self.reduction_policy, context), timeout=0.25)
+            if not isinstance(result, dict):
+                raise ValueError("Strategy must return an object")
+            self._policy_error = False
+            return result
+        except Exception:
+            if not self._policy_error:
+                self._record("reduction_policy_error", message="Custom policy failed; using balanced strategy")
+                _LOGGER.warning("Custom strategy failed; using balanced strategy", exc_info=True)
+            self._policy_error = True
+            self.reduction_policy = None
+            return None
+
+    def _rejected_proposals(self, rejected):
+        if rejected:
+            self._record("reduction_policy_error", message="Invalid strategy targets ignored; built-in strategy completes plan",
+                         rejected=rejected)
 
     async def _run_once(self, now=None):
         now = asyncio.get_running_loop().time() if now is None else now
@@ -664,6 +713,7 @@ class LoadController:
         await self._expire_pending(subs, now)
         if missing:
             self._normal_since = None
+            self._phase_normal_since = dict.fromkeys(PHASES)
             return
         # A fresh evaluation is requested for changes during the await.
         projected_totals, projected = self._project(totals, chargers, subs)
@@ -678,65 +728,75 @@ class LoadController:
         at_limit = {p for p in hot if simulation and
                     projected_totals[p] >= limits[p] - 1e-6 and over[p] > SIMULATOR_NOISE_A}
         control_hot = hot if not simulation else (hot & projected_hot) | at_limit
-        if control_hot or projected_hot:
+        urgent = control_hot | projected_hot
+        # The stability clock is per phase, not a blocking sleep. Any new
+        # overload resets that phase immediately and is treated in this cycle.
+        phase_busy = set(hot | urgent)
+        for c in projected:
+            if c.identifier in self.pending:
+                phase_busy.update(self._recovery_phases(c, subs[c.identifier],
+                    self.runtime.snapshots.get(c.identifier)) or PHASES)
+        stable = set()
+        for p in PHASES:
+            if p in phase_busy:
+                self._phase_normal_since[p] = None
+            else:
+                if p not in self._phase_normal_since:
+                    self._phase_normal_since[p] = self._normal_since if self._normal_since is not None else now
+                elif self._phase_normal_since[p] is None:
+                    self._phase_normal_since[p] = now
+                if now - self._phase_normal_since[p] >= self._recovery_delay() and now >= self._next_recovery_at:
+                    stable.add(p)
+        if urgent:
             self._normal_since = None
-            self._next_recovery_at = max(self._next_recovery_at, now + RECOVERY_STABLE_SECONDS)
-            # Do not let a post-ack cooldown block an urgent downward action.
-            # A reduction already accepted by the station may be tightened if
-            # projected load is still excessive. Never race unaccepted calls.
-            tighten = {sid for sid, p in self.pending.items()
-                       if p.action == "reduce" and p.entity_confirmed and not p.sending
-                       and not p.service_error}
-            blocked = (frozenset(self.pending) - tighten) | frozenset(
-                sid for sid, until in self.failed_stop_until.items() if now < until)
-            ready = [c for c in projected if c.identifier not in blocked]
-            invalid = [c for c in ready if c.active and (
-                c.setpoint is None or any(x is None for x in c.currents.values()))]
-            invalid_ids = {c.identifier for c in invalid}
-            reserve = SIMULATION_RESERVE_A if self.entry.data.get("simulator_entry_id") else 0.0
-            planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot | at_limit else limits[p]
-                               for p in PHASES}
-            # Optional policy only supplies proposed reductions. It cannot
-            # call HA services, change bounds or suppress the safe fallback.
-            kwargs = {"unavailable_ids": blocked | invalid_ids, "allow_stops": True,
-                      "stop_reserve": {p: 0.0 for p in PHASES}}
-            proposal = None
-            if self.reduction_policy is not None:
-                context = reduction_context(
-                    totals=totals, projected_totals=projected_totals, limits=limits,
-                    planning_limits=planning_limits, chargers=chargers, projected=projected,
-                    unavailable_ids=blocked | invalid_ids,
-                    names={sid: sub.title for sid, sub in subs.items()},
-                    installation={"id": self.entry.entry_id,
-                                  "name": getattr(self.entry, "title", ""),
-                                  "simulated": simulation},
-                    pending={sid: {"action": value.action, "target": value.target}
-                             for sid, value in self.pending.items()})
-                try:
-                    proposal = await asyncio.wait_for(
-                        self.hass.async_add_executor_job(self.reduction_policy, context), timeout=0.25)
-                    plan = plan_reductions(projected_totals, planning_limits, projected,
-                                           proposal=proposal, **kwargs)
-                    self._policy_error = False
-                except Exception:
-                    if not self._policy_error:
-                        self._record("reduction_policy_error",
-                                     message="Custom policy failed; using balanced strategy")
-                        _LOGGER.warning("Custom reduction policy refused; using built-in strategy",
-                                        exc_info=True)
-                    self._policy_error = True
-                    # Disable until reload, including after timeout: do not
-                    # enqueue more executor jobs from a faulty template.
-                    self.reduction_policy = None
-                    proposal = None
-            if proposal is None:
-                plan = plan_reductions(projected_totals, planning_limits, projected, **kwargs)
+        elif self._normal_since is None:
+            self._normal_since = now
+        margin, candidates = self._recovery_candidates(projected, subs, limits, projected_totals, stable, now)
+        tighten = {sid for sid, pending in self.pending.items()
+                   if pending.action == "reduce" and pending.entity_confirmed
+                   and not pending.sending and not pending.service_error}
+        blocked = (frozenset(self.pending) - tighten) | frozenset(
+            sid for sid, until in self.failed_stop_until.items() if now < until)
+        if not urgent and not candidates:
+            return
+        reserve = SIMULATION_RESERVE_A if simulation else 0.0
+        planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot | at_limit else limits[p]
+                           for p in PHASES}
+        context = self._strategy_context(totals, projected_totals, limits, planning_limits,
+            chargers, projected, subs, blocked, candidates)
+        proposal = await self._strategy_proposal(context)
+        if self._stopping:
+            return
+        if self._dirty:
+            # Never apply obsolete upward decisions. An urgent correction
+            # is not starved by continuous sensor updates: use fresh replan.
+            if not urgent:
+                return
+            # Re-evaluate immediately with trusted fallback if telemetry changed.
+            totals, limits, chargers = self._state()
+            if any(v is None for v in totals.values()) or any(v is None for v in limits.values()):
+                return
+            projected_totals, projected = self._project(totals, chargers, subs)
+            projected_over = excesses(projected_totals, limits)
+            projected_hot = {p for p in PHASES if projected_over[p] > EPS}
+            planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot else limits[p] for p in PHASES}
+            context = self._strategy_context(totals, projected_totals, limits, planning_limits,
+                chargers, projected, subs, blocked)
+            proposal, candidates = None, []
+        try:
+            plan, increases, rejected = plan_adjustments(context, projected, candidates, margin,
+                reserve=RECOVERY_HEADROOM_A, proposal=proposal, unavailable_ids=blocked)
+        except ValueError:
+            plan, increases, rejected = plan_adjustments(context, projected, candidates, margin,
+                reserve=RECOVERY_HEADROOM_A, unavailable_ids=blocked)
+        self._rejected_proposals(rejected)
+        if urgent:
             targets = dict(plan.targets)
             actions = []
             by_id = {c.identifier: c for c in chargers}
             for sid, target in targets.items():
                 actions.append((sid, "reduce", target))
-            for sid in (*plan.stops, *sorted(invalid_ids)):
+            for sid in plan.stops:
                 actions.append((sid, "stop", subs[sid].data[CONF_STOP]))
             # Report residual against the ACTUAL limit, not the buffer.
             remaining = {p: round(max(0, plan.remaining[p] - (limits[p] - planning_limits[p])), 3)
@@ -781,24 +841,31 @@ class LoadController:
                 self._residual = reason
             else:
                 self._residual = None
-            return
+        else:
+            self._residual = None
 
-        self._residual = None
-        if self.pending:
-            if any(p.action in ("reduce", "stop") for p in self.pending.values()):
-                self._normal_since = None
+        # No increase can overlap a phase affected by this plan; candidates
+        # were chosen using pre-command headroom. New overload preempts them.
+        if self._dirty or self._stopping:
             return
-        if self._normal_since is None:
-            self._normal_since = now
-            return
-        if (now - self._normal_since < RECOVERY_STABLE_SECONDS
-                or now < self._next_recovery_at):
-            return
-        ready = [c for c in projected if now >= self.ready_at.get(c.identifier, 0)]
+        by_id = {c.identifier: c for c in candidates}
+        for sid, target in increases.items():
+            candidate = by_id[sid]
+            sub = subs[sid]
+            if candidate.restart:
+                action, target = ("prepare_restart", target) if abs(candidate.setpoint - target) > EPS else ("start", sub.data[CONF_START])
+            else:
+                action = "restore"
+            await self._issue(sub, action, target, now)
+
+    def _recovery_candidates(self, projected, subs, limits, projected_totals, stable, now):
+        ready = [c for c in projected if c.identifier not in self.pending
+                 and now >= self.ready_at.get(c.identifier, 0)
+                 and now >= self.failed_stop_until.get(c.identifier, 0)]
         # Never reserve consignes for inactive/finished stations. The known
         # simulator physical forecast already accounts for active ramp/taper;
         # for physical installations reserve active unmeasured authorizations.
-        margin = {p: 0.0 if p in hot else limits[p] - projected_totals[p] for p in PHASES}
+        margin = {p: limits[p] - projected_totals[p] if p in stable else 0.0 for p in PHASES}
         for c in projected:
             if not c.active or c.setpoint is None:
                 continue
@@ -828,16 +895,16 @@ class LoadController:
                         or any(v > EPS for v in c.currents.values())):
                     continue
                 used = self._recovery_phases(c, sub, snap)
-                if not all(margin[p] + 1e-6 >= c.minimum + RECOVERY_HEADROOM_A for p in used):
+                if not used or not set(used) <= stable or not all(margin[p] + 1e-6 >= c.minimum + RECOVERY_HEADROOM_A for p in used):
                     continue
-                action, target = ("prepare_restart", c.minimum) if abs(c.setpoint - c.minimum) > EPS else ("start", sub.data[CONF_START])
-                candidates.append((0, c.minimum, -len(used), sid, used, action, target, c.minimum))
+                candidates.append(RecoveryCandidate(sid, tuple(used), c.setpoint, int(c.minimum),
+                                                    c.minimum, int(c.minimum), True))
                 continue
 
             if c.original is None or c.setpoint + EPS >= min(c.original, c.maximum):
                 continue
             used = self._recovery_phases(c, sub)
-            if not used or not any(c.currents[p] > EPS for p in used):
+            if not used or not set(used) <= stable or not any(c.currents[p] > EPS for p in used):
                 continue
             # Do not reserve a nonexistent extra draw above a known VE demand.
             # Below demand, the setpoint delta is a conservative upper bound
@@ -861,18 +928,10 @@ class LoadController:
             gain = max(0.0, min(target, demand) - min(c.setpoint, demand))
             if not all(margin[p] + 1e-6 >= gain + RECOVERY_HEADROOM_A for p in used):
                 continue
-            candidates.append((1, c.setpoint, len(used), sid, used, "restore", target, gain))
+            candidates.append(RecoveryCandidate(sid, tuple(used), c.setpoint, int(target),
+                                                demand, int(c.minimum)))
 
-        claimed = set()
-        for _, _, _, sid, used, action, target, gain in sorted(candidates, key=lambda item: item[:4]):
-            if claimed.intersection(used):
-                continue
-            if not all(margin[p] + 1e-6 >= gain + RECOVERY_HEADROOM_A for p in used):
-                continue
-            if await self._issue(subs[sid], action, target, now):
-                claimed.update(used)
-                for p in used:
-                    margin[p] -= gain
+        return margin, candidates
 
     async def async_evaluate(self):
         """Catch errors, notify the user, and re-run for coalesced events."""

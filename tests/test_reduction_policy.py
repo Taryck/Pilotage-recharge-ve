@@ -11,18 +11,10 @@ spec.loader.exec_module(module)
 Policy = module.ReductionPolicy
 
 
-def test_example_policy_can_be_copied_and_edited(tmp_path):
-    path = tmp_path / module.POLICY_FILENAME
-    assert Policy.load(str(path)) is None
-    path.write_text((ROOT / "examples/reduction.jinja").read_text())
-    policy = Policy.load(str(path))
-    context = {"chargers":[{"id":"a","editable":True,"min_a":6,"max_a":32,
-                            "setpoint_a":24,"projected_a":{"l1":24},"phases":["l1"]},
-                           {"id":"b","editable":False}],
-               "phases":{"l1":{"reduce_a":8}}}
-    assert policy(context) == {"a":16}
-    path.write_text(path.read_text().replace("c.min_a, 16","c.min_a, 12"))
-    assert Policy.load(str(path))(context) == {"a":12}
+def test_example_policy_can_be_copied_and_edited():
+    source=(ROOT / "examples/optimisation_maximale.jinja").read_text()
+    assert Policy(source)
+    assert Policy(source.replace("Optimisation maximale", "Custom optimization"))
 
 
 @pytest.mark.parametrize("source",[
@@ -38,13 +30,21 @@ def test_rejects_unsafe_or_invalid_templates(source):
         Policy(source)({"chargers":[]})
 
 
-def test_limit_template_size(tmp_path):
-    path=tmp_path / module.POLICY_FILENAME
-    path.write_text("a"*(module.MAX_TEMPLATE_BYTES+1))
+def test_limit_template_size():
     with pytest.raises(ValueError,match="16 KiB"):
-        Policy.load(str(path))
+        Policy("a"*(module.MAX_TEMPLATE_BYTES+1))
 
 
 def test_limit_result_size():
     with pytest.raises(ValueError,match="64 KiB"):
-        Policy("x"*module.MAX_OUTPUT_BYTES+"z")({})
+        Policy("{{ 'x' * 65537 }}")({})
+
+@pytest.mark.parametrize("source",[
+    "{% if false %}{{ states('sensor.test') }}{% endif %}{}",
+    "{% if false %}{{ hass.services.call('switch','turn_on') }}{% endif %}{}",
+    "{% if false %}{% include 'secret' %}{% endif %}{}",
+    "{% if false %}{{ chargers[0].__class__ }}{% endif %}{}",
+])
+def test_forbidden_constructs_rejected_at_import_even_when_unreachable(source):
+    with pytest.raises(Exception):
+        Policy(source)

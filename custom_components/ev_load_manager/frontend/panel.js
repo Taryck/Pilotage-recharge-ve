@@ -441,6 +441,69 @@ class Dashboard extends HTMLElement {
     editor.button.disabled=editor.input.disabled||!editor.dirty||!editor.input.checkValidity()||
       !Number.isFinite(editor.input.valueAsNumber)||editor.input.valueAsNumber===editor.current;
   }
+  buildStrategies(parent,entryId) {
+    const fr=this.readLocale()==="fr";
+    const tr=(f,e)=>fr?f:e;
+    node(parent,"h3",tr("Stratégies de pilotage","Regulation strategies"));
+    node(parent,"p",tr("Importer des fichiers Jinja. Une seule stratégie par installation ; le moteur intégré complète les décisions.","Import Jinja files. One active strategy per installation; the built-in planner completes decisions."),"muted");
+    const controls=node(parent,"div","","actions"), selector=node(controls,"select");
+    selector.setAttribute("aria-label",tr("Stratégie","Strategy"));
+    const file=node(controls,"input");file.type="file";file.accept=".jinja,.j2";file.setAttribute("aria-label",tr("Fichier de stratégie","Strategy file"));
+    const timing=node(controls,"label",tr("Stabilisation (s) ","Stability (s) "));
+    const delay=node(timing,"input");delay.type="number";delay.min="0";delay.max="300";delay.step="1";delay.value="15";
+    const feedback=node(parent,"p","","muted"), report=node(parent,"pre");report.style.whiteSpace="pre-wrap";
+    const call=(action,args={})=>this._hass.callWS({type:DOMAIN+"/strategies",entry:entryId,action,...args});
+    const download=(name,source,type="text/plain")=>{const url=URL.createObjectURL(new Blob([source],{type}));const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+    const description=node(parent,"p","","muted");description.style.whiteSpace="pre-wrap";
+    const editBox=node(parent,"div","","mapping");editBox.hidden=true;
+    const editName=node(editBox,"input");editName.placeholder=tr("Identifiant du fichier","File identifier");
+    editName.setAttribute("aria-label",tr("Identifiant de stratégie","Strategy identifier"));
+    let editor;
+    const setEditor=source=>{
+      if(!editor)editor=nativeControl(editBox,"ha-selector",{hass:this._hass,selector:{template:{}},value:source,
+        label:tr("Code Jinja (titre et description dans le commentaire initial)","Jinja code (title and description in initial comment)")},
+        value=>{editor.value=value;},PICKER_WORDS[fr?"fr":"en"]);
+      else editor.value=source;
+      editBox.hidden=false;
+    };
+    let list={}, editingExisting=false;
+    const run=async fn=>{try{await fn();}catch(e){feedback.textContent=e.message||String(e);}};
+    const describe=()=>{
+      const item=list[selector.value];
+      description.textContent=item?item.description:tr(
+        "Le moteur intégré équilibre les intensités par pas de 1 A, complète les baisses, arrête une borne au besoin, puis remonte les consignes sans dépasser le nominal ni la capacité disponible. Les augmentations restent temporisées et ne dépensent pas de courant libéré non confirmé.",
+        "The built-in planner balances currents in 1 A steps, completes reductions, stops a charger if needed, then restores setpoints within nominal and available capacity. Upward changes are paced and never spend unconfirmed headroom.");
+      remove.disabled=!item||item.builtin;
+      edit.disabled=!item||item.builtin;
+    };
+    const update=data=>{
+      list=data.strategies||{};
+      selector.replaceChildren();let base=node(selector,"option",tr("Stratégie de repli","Built-in fallback"));base.value="";
+      for(const [name,item] of Object.entries(list)){const o=node(selector,"option",item.title);o.value=name;}
+      selector.value=data.selected||"";delay.value=String(data.delay??15);
+      feedback.textContent=tr("Active : ","Active: ")+(list[data.selected]?.title||tr("Repli","Fallback"));
+      describe();
+    };
+    selector.addEventListener("change",describe);
+    this.button(controls,tr("Importer","Import"),()=>run(async()=>{const f=file.files?.[0];if(!f)return;if(f.size>16384)throw Error(tr("Fichier trop volumineux","File too large"));update(await call("upload",{name:f.name.replace(/\.(jinja|j2)$/i,""),source:await f.text()}));file.value="";}));
+    this.button(controls,tr("Activer","Activate"),()=>run(async()=>update(await call("select",{name:selector.value}))));
+    this.button(controls,tr("Enregistrer délai","Save delay"),()=>run(async()=>{if(!delay.checkValidity()||delay.value==="")return;await call("delay",{seconds:delay.valueAsNumber});feedback.textContent=tr("Délai enregistré","Delay saved");}));
+    const remove=this.button(controls,tr("Supprimer","Delete"),()=>run(async()=>{if(selector.value&&!list[selector.value]?.builtin&&window.confirm(tr("Supprimer cette stratégie ?","Delete this strategy?")))update(await call("delete",{name:selector.value}));}));
+    const edit=this.button(controls,tr("Modifier","Edit"),()=>run(async()=>{
+      if(!selector.value||list[selector.value]?.builtin)return;
+      editingExisting=true;editName.value=selector.value;editName.disabled=true;setEditor(await call("download",{name:selector.value}));
+    }));
+    this.button(controls,tr("Nouvelle stratégie","New strategy"),()=>{editingExisting=false;editName.value="";editName.disabled=false;setEditor("{# title: Nouveau titre\ndescription: Décrire la politique de pilotage.\n#}\n{{ {} | tojson }}");});
+    this.button(editBox,tr("Enregistrer la stratégie","Save strategy"),()=>run(async()=>{
+      update(await call(editingExisting?"edit":"upload",{name:editName.value,source:editor.value}));editBox.hidden=true;
+    }));
+    this.button(editBox,tr("Annuler","Cancel"),()=>{editBox.hidden=true;});
+    this.button(controls,tr("Télécharger","Download"),()=>run(async()=>{if(selector.value)download(selector.value+".jinja",await call("download",{name:selector.value}));}));
+    this.button(controls,tr("Tester (12 cas)","Test (12 cases)"),()=>run(async()=>{feedback.textContent=tr("Test virtuel en cours…","Offline test running…");const data=await call("test",{name:selector.value,seed:Math.floor(Math.random()*2147483647)});const cases=data.cases||[];report.textContent=cases.map((c,i)=>`${i+1}. ${c.mode}: ${c.feasible?(c.pass?"OK":"!"):"N/A"} | ${c.efficiency_before.toFixed(1)}% → ${c.efficiency_after.toFixed(1)}% | ${tr("rejets","rejected")}: ${Object.keys(c.rejected).length} | ${c.feasible?"":tr("impossible / aucune marge","infeasible / no headroom")}`).join("\n");feedback.textContent=`${cases.filter(c=>c.pass).length}/${cases.filter(c=>c.feasible).length} · ${tr("non applicables","not applicable")}: ${cases.filter(c=>!c.feasible).length} · seed ${data.seed}`;download("strategie-test.json",JSON.stringify(data,null,2),"application/json");}));
+    const examples=node(parent,"div","","actions");
+    for(const [name,label,en] of [["optimisation_maximale","Optimisation maximale","Maximum utilization"],["gros_consommateurs","Gros consommateurs","Largest consumers"]])this.button(examples,tr(label,en)+" (.jinja)",()=>run(async()=>download(name+".jinja",await call("example",{name}))));
+    run(async()=>update(await call("list")));
+  }
   async downloadDiagnostics() {
     if(!this.selected)return;
     try {
@@ -576,6 +639,8 @@ class Dashboard extends HTMLElement {
     const sb=node(settings,"div","","card-body");
     node(sb,"p",this.t("configHelp"),"muted");
     node(sb,"p",this.t("configNote"),"muted");
+    const strategyBox=node(sb,"section","","mapping");
+    this.buildStrategies(strategyBox,entry.id);
     const mapping=node(sb,"div","","settings-phases");
     const configHead=node(sb,"div","","heading");node(configHead,"h3",this.t("chargerConfig"));this.link(configHead,this.t("edit"));
     const configRows=node(sb,"div","","config-table");

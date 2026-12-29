@@ -292,10 +292,18 @@ async def run(directory, port):
                 assert snap["result"][0]["fixed_limits_a"] == {p:58 for p in PHASES}
                 fractional = await request(admin, {"type":"ev_load_manager/manual","entry":entry.entry_id,"kind":"setpoint","target":sub.subentry_id,"value":12.3},51)
                 assert not fractional["success"]
-                # Editable administrator policy: a real file and HA reload;
-                # a custom target lower than the default must be applied.
-                policy_file=Path(hass.config.path("ev_load_manager_reduction.jinja"))
-                policy_file.write_text('{% set c=chargers[0] %}{{ dict([(c.id,7)]) | tojson if c.editable and c.setpoint_a > 7 and c.projected_a.l1 > 7 else "{}" }}')
+                # Editable administrator policy through the backed-up catalogue.
+                source='{# title: Smoke test\ndescription: Deliberately lower current for verification. #}\n{% set c=chargers[0] %}{{ dict([(c.id,7)]) | tojson if c.editable and c.setpoint_a > 7 and c.projected_a.l1 > 7 else "{}" }}'
+                old_runtime=entry.runtime_data
+                upload=await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,
+                                               "action":"upload","name":"smoke","source":source},59)
+                assert upload["success"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and entry.runtime_data is not old_runtime)
+                activate=await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,
+                                                 "action":"select","name":"smoke"},60)
+                assert activate["success"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED and
+                               entry.runtime_data.controller.reduction_policy is not None)
                 await hass.services.async_call("input_number","set_value",
                     {"entity_id":"input_number.virtual_setpoint","value":16},blocking=True)
                 hass.states.async_set("sensor.virtual_charger_l1",12,{"unit_of_measurement":"A"})
@@ -312,7 +320,19 @@ async def run(directory, port):
                 hass.states.async_set("sensor.virtual_total_l1_alt",56,{"unit_of_measurement":"A"})
                 await wait_for(lambda: not entry.runtime_data.controller.pending)
                 assert entry.runtime_data.controller.reduction_policy is not None
-                print("Custom Jinja policy: loaded from /config and applied real HA command.",flush=True)
+                # Real WS rights + catalogue and offline test (no hardware writes).
+                strategy_list = await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,"action":"list"},61)
+                assert strategy_list["success"] and strategy_list["result"]["strategies"]["optimisation_maximale"]["builtin"]
+                denied = await request(ordinary, {"type":"ev_load_manager/strategies","entry":entry.entry_id,"action":"list"},62)
+                assert not denied["success"]
+                sample = await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,"action":"example","name":"gros_consommateurs"},63)
+                assert sample["success"] and "budget_ok" in sample["result"]
+                upload = await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,"action":"upload","name":"test local","source":sample["result"]},64)
+                assert upload["success"] and "test local" in upload["result"]["strategies"]
+                await wait_for(lambda: entry.state == ConfigEntryState.LOADED)
+                report = await request(admin, {"type":"ev_load_manager/strategies","entry":entry.entry_id,"action":"test","name":"test local","seed":42},65)
+                assert report["success"] and report["result"]["offline"] and len(report["result"]["cases"])==12
+                print("Custom Jinja policy: loaded from configuration entry and applied real HA command.",flush=True)
                 print("Home Assistant smoke test passed: real config flow, charger creation, admin rights, static panel, WebSocket history, manual commands, automatic overload correction, audit and options reload.")
             finally:
                 await admin.close()
