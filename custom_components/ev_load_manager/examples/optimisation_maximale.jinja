@@ -1,0 +1,84 @@
+{# title: Optimisation maximale
+description: Équilibrer les intensités par borne par pas de 1 A, privilégier la couverture des phases surchargées puis le monophasé à égalité. En remontée, privilégier les bornes redémarrables puis les plus faibles consignes. Le repli sécurise et complète le plan. Objectif : taux d’utilisation élevé sans dépasser la limite.
+#}
+{%- set ns = namespace(targets=[], rows=[], remaining=[], budget=[], claimed=[]) -%}
+{%- set eps = 0.00001 -%}
+{%- for p in phases -%}
+  {%- set ns.remaining = ns.remaining + [[p, phases[p].reduce_a]] -%}
+{%- endfor -%}
+{%- for c in chargers if c.editable -%}
+  {%- set ns.rows = ns.rows + [[c.id, {"c": c, "setpoint": c.setpoint_a, "draws": c.projected_a}]] -%}
+{%- endfor -%}
+{%- set ns.rows = dict(ns.rows) -%}
+{%- set ns.remaining = dict(ns.remaining) -%}
+{%- set bound = namespace(value=0) -%}
+{%- for id, row in ns.rows.items() -%}
+  {%- set bound.value = bound.value + [0, (row.setpoint | round(0,"ceil") | int) - row.c.min_a] | max -%}
+{%- endfor -%}
+{%- for step in range([bound.value | int, 100000] | min) -%}
+  {# Rendre un plan partiel si la limite de calcul approche. #}
+  {%- if not budget_ok() -%}{%- break -%}{%- endif -%}
+  {%- set hot = namespace(phases=[]) -%}
+  {%- for p, excess in ns.remaining.items() if excess > eps -%}
+    {%- set hot.phases = hot.phases + [p] -%}
+  {%- endfor -%}
+  {%- if not hot.phases -%}{%- break -%}{%- endif -%}
+  {%- set choice = namespace(items=[]) -%}
+  {%- for id, row in ns.rows.items() -%}
+    {%- set c = row.c -%}
+    {%- set draw = namespace(highest=0, coverage=0) -%}
+    {%- for p in hot.phases -%}
+      {%- set draw.highest = [draw.highest, row.draws[p]] | max -%}
+      {%- if row.draws[p] > c.min_a + eps -%}{%- set draw.coverage = draw.coverage + 1 -%}{%- endif -%}
+    {%- endfor -%}
+    {%- if row.setpoint > c.min_a + eps and draw.highest > c.min_a + eps -%}
+      {%- set nominal = c.setpoint_a if c.memorized_a is none else c.memorized_a -%}
+      {%- set choice.items = choice.items + [[-draw.highest, -draw.coverage, c.phases | length, [0, nominal-row.setpoint] | max, id]] -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if not choice.items -%}{%- break -%}{%- endif -%}
+  {%- set best = (choice.items | sort | first) -%}
+  {%- set id = best[4] -%}
+  {%- set row = ns.rows[id] -%}
+  {# Pas virtuel de 1 A, en sautant les consignes sans effet physique. #}
+  {%- set target = [row.c.min_a, [(row.setpoint | round(0,"ceil") | int)-1, ((-best[0]) | round(0,"ceil") | int)-1] | min] | max | int -%}
+  {%- set update = namespace(draws=[], remaining=[]) -%}
+  {%- for p in phases -%}
+    {%- set new = [row.draws[p], target] | min -%}
+    {%- set update.draws = update.draws + [[p, new]] -%}
+    {%- set update.remaining = update.remaining + [[p, [0, ns.remaining[p] - (row.draws[p]-new)] | max]] -%}
+  {%- endfor -%}
+  {%- set ns.remaining = dict(update.remaining) -%}
+  {%- set ns.rows = dict(ns.rows.items() | list + [[id, {"c":row.c,"setpoint":target,"draws":dict(update.draws)}]]) -%}
+  {%- set ns.targets = ns.targets + [[id, target]] -%}
+  {%- set ns.claimed = ns.claimed + row.c.phases -%}
+{%- endfor -%}
+{%- if budget_ok() -%}
+  {%- set ordered = namespace(items=[]) -%}
+  {%- for p in phases -%}
+    {%- set ns.budget = ns.budget + [[p, phases[p].available_a]] -%}
+  {%- endfor -%}
+  {%- set ns.budget = dict(ns.budget) -%}
+  {%- for c in chargers if c.can_restore -%}
+    {%- set ordered.items = ordered.items + [[0 if c.restart else 1, c.min_a if c.restart else c.setpoint_a, -(c.phases | length) if c.restart else c.phases | length, c.id, c]] -%}
+  {%- endfor -%}
+  {%- for item in ordered.items | sort -%}
+    {%- if not budget_ok() -%}{%- break -%}{%- endif -%}
+    {%- set c = item[4] -%}
+    {%- set target = c.min_a if c.restart else [c.max_a, c.memorized_a] | min -%}
+    {# The fallback clamps the requested nominal to the safe current-cycle ceiling. #}
+    {%- set gain = c.min_a if c.restart else 1 -%}
+    {%- set can = namespace(ok=true) -%}
+    {%- for p in c.phases -%}
+      {%- if p in ns.claimed or phases[p].reduce_a > eps or gain > ns.budget[p] + eps -%}{%- set can.ok = false -%}{%- endif -%}
+    {%- endfor -%}
+    {%- if can.ok and c.id not in dict(ns.targets) -%}
+      {%- set ns.targets = ns.targets + [[c.id,target]] -%}
+      {%- set ns.claimed = ns.claimed + c.phases -%}
+      {%- for p in c.phases -%}
+        {%- set ns.budget = dict(ns.budget.items() | list + [[p, ns.budget[p]-gain]]) -%}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endif -%}
+{{ dict(ns.targets) | tojson }}

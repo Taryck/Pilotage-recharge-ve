@@ -2,7 +2,16 @@
 
 Intégration personnalisée Home Assistant (HACS) pour répartir le courant disponible entre plusieurs bornes de recharge, sur une installation monophasée ou triphasée.
 
-**Version 0.5.8 : stratégie de délestage modulaire, consignes entières, reprise accélérée et isolation renforcée.**
+**Version 0.5.9 — catalogue de stratégies, baisse et remontée modulaires.**
+
+Documentation : [Architecture](ARCHITECTURE.md) · [Contrat et exemples de stratégies](STRATEGIES.md).
+
+## Version 0.5.9
+
+- Plusieurs stratégies Jinja importables depuis Paramétrage, une active par installation ; deux exemples protégés, sélectionnables et téléchargeables ; titre et description documentés.
+- Contrat v2 sans mode global : réduction et remontée simultanées par phase ; filtrage individuel des propositions, complément équilibré Python, contrôle cumulatif des hausses.
+- Délai de stabilité réglable, 12 cas aléatoires hors ligne sur le matériel configuré, diagnostic JSON des propositions et corrections.
+- Retrait du simulateur historique `ev_load_simulator` 0.1.0 ; scénarios migrés dans Charging Station Simulator. La version 0.5.8 reste dans l’historique Git.
 
 > Cette intégration vise à limiter les dépassements de courant mesurés, mais **ne remplace pas un disjoncteur, ni une protection électrique réglementaire ou un délesteur certifié**. En cas de panne, redémarrage ou indisponibilité de Home Assistant, aucune régulation n'est garantie.
 
@@ -242,72 +251,13 @@ Les arrêts sont planifiés si les réductions jusqu'aux minima ne suffisent pas
 
 **Mémorisation :** la consigne initiale, la commande initiale et les courants initiaux sont sauvegardés sur disque **avant toute première réduction effective** et conservés pendant les vagues successives.
 
-### 2 bis. Personnaliser la stratégie de réduction
+### 2 bis. Personnaliser la stratégie de pilotage
 
-Le contrôleur Home Assistant ne dépend pas d'une stratégie particulière.
-`planner.py` est le moteur pur et testable : il reçoit les mesures et les
-contraintes, valide les propositions et construit le plan final.
-`reduction_policy.py` permet d'utiliser un modèle Jinja sans modifier
-l'intégration ni les fichiers installés par HACS.
-
-1. Copier l'[exemple Jinja](custom_components/ev_load_manager/examples/reduction.jinja)
-   dans le répertoire de configuration HA sous le nom
-   `/config/ev_load_manager_reduction.jinja` (par exemple avec File editor).
-2. Modifier le fichier selon la stratégie souhaitée.
-3. Recharger l'intégration Gestion de recharge VE. Le fichier est lu à ce
-   moment, pas à chaque mesure. Le même fichier reçoit les identifiants de
-   toutes les installations et peut choisir une stratégie par installation.
-4. Pour revenir au comportement standard, supprimer ce fichier et recharger.
-
-**Contrat d'entrée v1** (valeurs en A ; `null` signifie indisponible ou
-non mémorisé) :
-
-| Variable | Contenu |
-|---|---|
-| `api_version` | 1 |
-| `installation` | `id`, `name`, `simulated` |
-| `phases.l1`, `phases.l2`, `phases.l3` | `measured_a`, `projected_a`, `limit_a` (limite dure), `target_a` (avec réserve), `reduce_a`, `available_a` (écarts positifs au target) |
-| `chargers` | Liste exhaustive des bornes, même arrêtées ou indisponibles |
-
-Chaque borne contient :
-
-| Champ | Signification |
-|---|---|
-| `id`, `name` | Identifiant stable de sous-entrée HA et libellé |
-| `currents_a` | Trois courants mesurés (L1, L2, L3) |
-| `projected_a` | Courants anticipés, tenant compte des commandes déjà envoyées |
-| `phases` | Phases qui consomment selon la prévision |
-| `setpoint_a`, `memorized_a` | Consigne courante et consigne de référence sauvegardée |
-| `min_a`, `max_a` | Bornes matérielles entières |
-| `active`, `editable` | Borne active et autorisée à être réduite |
-| `pending` | Commande en cours (`action`, `target`) ou null |
-
-**Sortie :** un objet JSON dont chaque clé est un identifiant de borne,
-et chaque valeur sa **nouvelle consigne entière**. Exemple :
-`{"id_borne_1": 12, "id_borne_2": 14}`. Ne pas inclure les bornes
-inchangées. `{}` laisse le moteur équilibré résoudre le dépassement.
-
-Le modèle est appelé uniquement lors du délestage. Il ne peut ni augmenter
-une consigne, ni choisir une entité HA, ni exécuter des services. Une
-proposition partielle est complétée par la stratégie standard ; les
-arrêts de dernier recours, la cadence de reprise, la mémoire et les
-confirmations restent gérés par le contrôleur. Toute proposition invalide
-est rejetée intégralement, avec retour automatique à la stratégie standard
-et événement dans le journal. Le modèle Jinja s'exécute sans API HA dans
-un environnement isolé, avec un budget d'attente de 250 ms ; les fichiers
-et résultats sont bornés en taille. Le modèle est du code de configuration
-réservé à un administrateur de confiance, pas du code à recevoir d'un tiers :
-un modèle volontairement gourmand peut encore consommer des ressources.
-Une erreur désactive le modèle jusqu'au prochain rechargement.
-
-Pour une stratégie Python avancée, le point d'extension pur est
-`reduction_context(...)` et le paramètre `proposal` de
-`plan_reductions(...)`. Aucune dépendance à Home Assistant n'est nécessaire
-pour les tests du moteur.
+Consulter [STRATEGIES.md](STRATEGIES.md) pour le catalogue, le contrat JSON v2, les deux Jinja, les contrôles de sortie et le banc de tests hors ligne. Les trois phases sont traitées dans un seul instantané ; le moteur de repli complète les décisions et conserve les contrôles de sécurité. Les stratégies sont incluses dans les sauvegardes de la configuration HA. L’ancien fichier global de la 0.5.8 n’est plus utilisé.
 
 ### 3. Restauration progressive
 
-Après 15 s de stabilité, avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Si une marge importante existe, une hausse peut porter le courant total à 80 % de la limite sur la phase la plus contraignante ; ensuite les hausses sont limitées à 4 A. La réserve de 0,7 A reste applicable. La reprise favorise les consignes les plus faibles ; à égalité, les monophasées utilisent en priorité les marges indépendantes. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
+Après le délai de stabilité (15 s par défaut, réglable), avec les commandes de délestage confirmées, le contrôleur autorise **une action de reprise par phase toutes les 10 s** au plus. Si une marge importante existe, une hausse peut porter le courant total à 80 % de la limite sur la phase la plus contraignante ; ensuite les hausses sont limitées à 4 A. La réserve de 0,7 A reste applicable. La reprise favorise les consignes les plus faibles ; à égalité, les monophasées utilisent en priorité les marges indépendantes. Un dépassement anticipé interrompt la reprise ; une phase mesurée au-dessus de la limite ne reçoit aucune hausse.
 
 Les bornes **arrêtées par le module** sont considérées en priorité pour un redémarrage avant les autres augmentations, sous réserve de marge pour leur courant minimal. La consigne est d'abord préparée à ce minimum. Une borne terminée n'est pas redémarrée.
 

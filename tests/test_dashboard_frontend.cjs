@@ -87,7 +87,7 @@ const { chromium } = require("playwright");
         limit:[i<40?60:55,60,60],chargers:Object.fromEntries(entry.rows.map((c,index)=>[c.id,[0,1,2].map(phase=>index%3===phase&&index<12?Math.max(0,i<15?i*.8:11+(index%4)*.3-Math.sin(i*.17)):0)]))});
       const points=Array.from({length:60},(_,i)=>makePoint(i+1));
       points[24].total[0]=null;points[24].chargers.charger_0[0]=null; // explicit gap
-      window.entries=[entry,physical];window.points=points;window.commands=[];
+      window.entries=[entry,physical];window.points=points;window.commands=[];window.strategies={optimisation_maximale:{title:"Optimisation maximale",description:"Équilibrer",builtin:true},gros_consommateurs:{title:"Gros consommateurs",description:"Somme des phases",builtin:true}};window.strategySelected="";
       const panel=document.createElement("ev-load-manager-panel");
       if (!(panel instanceof customElements.get("ev-load-manager-panel")) || !panel.shadowRoot) {
         throw new Error("Custom panel construction failed: expected an upgraded element with Shadow DOM");
@@ -100,6 +100,13 @@ const { chromium } = require("playwright");
         window.commands.push(msg);
         if(msg.type.endsWith("/dashboard"))return structuredClone(window.entries);
         const e=window.entries.find(x=>x.id===msg.entry);
+        if(msg.type.endsWith("/strategies")){
+          if(msg.action==="upload")window.strategies[msg.name]={title:msg.name,description:"Test",builtin:false};
+          if(msg.action==="select")window.strategySelected=msg.name;
+          if(["list","upload","select","delete"].includes(msg.action))return {strategies:window.strategies,selected:window.strategySelected,delay:15};
+          if(msg.action==="example"||msg.action==="download")return "{{ {} | tojson }}";
+          if(msg.action==="test")return {seed:msg.seed,offline:true,cases:Array.from({length:12},(_,i)=>({mode:i%2?"restore":"reduce",pass:true,feasible:true,efficiency_before:65,efficiency_after:98,rejected:{}}))};
+        }
         if(msg.type.endsWith("/diagnostics"))return {version,installation:e.name,events:e.operational_events};
         if(msg.type.endsWith("/history")){
           const all=e.id==="simulation"?window.points:[{seq:1,time:now-5000,total:[21,13,16],limit:[30,30,30],chargers:{}},{seq:2,time:now,total:[22,15,16],limit:[30,30,30],chargers:{}}];
@@ -164,6 +171,21 @@ const { chromium } = require("playwright");
     await page.getByRole("button",{name:"Enregistrer les sources",exact:true}).click();
     await page.waitForFunction(()=>window.entries[0].phase_entities.l1==="sensor.ev_sim_total_l1");
     await page.getByRole("button",{name:"Paramétrage"}).click();
+    await page.getByText("Stratégies de pilotage",{exact:true}).waitFor();
+    const exampleDL=page.waitForEvent("download");
+    await page.getByRole("button",{name:"Optimisation maximale (.jinja)"}).click();
+    assert.equal((await exampleDL).suggestedFilename(),"optimisation_maximale.jinja");
+    await page.getByLabel("Fichier de stratégie").setInputFiles({name:"test.jinja",mimeType:"text/plain",buffer:Buffer.from("{# title: Test\ndescription: Test catalogue. #}\n{{ {} | tojson }}")});
+    await page.getByRole("button",{name:"Importer",exact:true}).click();
+    await page.getByLabel("Stratégie",{exact:true}).selectOption("gros_consommateurs");
+    assert.ok(await page.getByRole("button",{name:"Supprimer",exact:true}).isDisabled());
+    await page.getByLabel("Stratégie",{exact:true}).selectOption("test");
+    await page.getByRole("button",{name:"Activer",exact:true}).click();
+    await page.waitForFunction(()=>window.strategySelected==="test");
+    const reportDL=page.waitForEvent("download");
+    await page.getByRole("button",{name:"Tester (12 cas)"}).click();
+    assert.equal((await reportDL).suggestedFilename(),"strategie-test.json");
+    await page.getByText(/12\/12 · non applicables: 0/).waitFor();
     assert.ok(await page.locator(".settings .mapping").getByText("sensor.ev_sim_total_l1",{exact:true}).isVisible());
     assert.ok(await page.getByText("number.borne_2",{exact:true}).isVisible());
     assert.equal(await page.getByRole("link",{name:"Ajouter une borne"}).getAttribute("href"),"/config/integrations/integration/ev_load_manager");

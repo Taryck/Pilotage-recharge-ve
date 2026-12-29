@@ -40,6 +40,7 @@ async def register(hass, entry):
                 websocket_api.async_register_command(hass, configure_sources)
                 websocket_api.async_register_command(hass, configure_limit_source)
                 websocket_api.async_register_command(hass, diagnostics)
+                websocket_api.async_register_command(hass, strategies)
                 hass.data[KEY + "_registered"] = True
             await panel_custom.async_register_panel(
                 hass, frontend_url_path=PATH, webcomponent_name=PATH + "-panel",
@@ -213,3 +214,68 @@ async def diagnostics(hass, connection, msg):
                      for key in ("ack_timeout", "control_interval", "settle_delay")},
         "snapshots": entry.runtime_data.snapshots,
     })
+
+
+@websocket_api.websocket_command({
+    vol.Required('type'): DOMAIN + '/strategies',
+    vol.Required('entry'): str,
+    vol.Required('action'): vol.In(['list','upload','edit','select','delete','download','example','test','delay']),
+    vol.Optional('name'): str,
+    vol.Optional('source'): str,
+    vol.Optional('seconds'): vol.All(int, vol.Range(min=0,max=300)),
+    vol.Optional('seed', default=42): vol.All(int, vol.Range(min=0,max=2147483647)),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def strategies(hass, connection, msg):
+    """Catalogue is per installation; testing never calls hardware services."""
+    from .strategy_catalog import (SELECTED, list_catalogue, source_for, example_source,
+                                   next_options, compile_source, scenarios, evaluate_case)
+    entry = hass.data.get(KEY, {}).get(msg['entry'])
+    if entry is None:
+        connection.send_error(msg['id'], 'not_found', 'Installation unavailable')
+        return
+    action, name = msg['action'], msg.get('name')
+    try:
+        def listing(options):
+            return {'strategies': list_catalogue(options), 'selected': options.get(SELECTED,''),
+                    'delay': options.get('recovery_stable_seconds',15)}
+        if action == 'list':
+            result = await hass.async_add_executor_job(listing, entry.options)
+        elif action == 'delay':
+            options = {**entry.options, 'recovery_stable_seconds':msg['seconds']}
+            hass.config_entries.async_update_entry(entry, options=options)
+            result = {'seconds':msg['seconds']}
+        elif action == 'example':
+            result = await hass.async_add_executor_job(example_source, name)
+        elif action == 'download':
+            result = await hass.async_add_executor_job(source_for, entry.options, name)
+        elif action in ('upload','edit','select','delete'):
+            options = await hass.async_add_executor_job(next_options, entry.options, action, name, msg.get('source'))
+            hass.config_entries.async_update_entry(entry, options=options)
+            result = await hass.async_add_executor_job(listing, options)
+        else:
+            controller = entry.runtime_data.controller
+            _, limits, chargers = controller._state()
+            subs = {s.subentry_id:s for s in controller._subs()}
+            from .const import CONF_CURRENT_PREFIX
+            rows = [{'id':c.identifier, 'name':subs[c.identifier].title, 'min_a':c.minimum, 'max_a':c.maximum,
+                     'phases':[p for p in PHASES if subs[c.identifier].data.get(CONF_CURRENT_PREFIX+p)]} for c in chargers]
+            # Use observed/virtual connection where known; otherwise configured mappings.
+            for row, c in zip(rows, chargers):
+                used = controller._recovery_phases(c, subs[c.identifier])
+                if used:
+                    row['phases'] = list(used)
+            policy = await hass.async_add_executor_job(compile_source, await hass.async_add_executor_job(source_for, entry.options, name)) if name else None
+            result = {'seed':msg['seed'], 'cases': [], 'offline':True}
+            for case in scenarios(rows, limits, msg['seed']):
+                proposed = await asyncio.wait_for(hass.async_add_executor_job(policy, case[0]), timeout=.25) if policy else {}
+                result['cases'].append(await hass.async_add_executor_job(evaluate_case, case, proposed))
+    except (ValueError, KeyError, TypeError, asyncio.TimeoutError) as exc:
+        connection.send_error(msg['id'], 'invalid_strategy', str(exc) or 'Strategy timed out')
+        return
+    except Exception:
+        _LOGGER.exception('Strategy operation failed')
+        connection.send_error(msg['id'], 'invalid_strategy', 'Strategy could not be evaluated')
+        return
+    connection.send_result(msg['id'], result)

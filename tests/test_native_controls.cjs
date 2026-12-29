@@ -72,6 +72,15 @@ const selector=mode==="manager"?"ev-load-manager-panel":"charging-station-simula
     await limit.locator("ha-combo-box-item").filter({hasText:"Native garage 495"}).first().click();
     await waitValue(limit,"sensor.native_current_495");
     console.log("Native Number / Entity toggle works");
+    await dashboard.getByRole("button",{name:/^(Paramétrage|Settings)$/}).click();
+    await dashboard.getByRole("button",{name:/Nouvelle stratégie|New strategy/}).click();
+    const template=dashboard.locator("ha-selector-template");
+    await template.waitFor({timeout:15000});
+    const editor=template.locator("ha-code-editor");
+    await editor.waitFor({state:"attached",timeout:15000});
+    assert.match(await template.evaluate(el=>el.value),/title: Nouveau titre/);
+    console.log("Native Home Assistant Jinja editor works");
+
   }
   assert.deepEqual(errors,[]);
   console.log("Real Home Assistant native controls passed");

@@ -66,7 +66,8 @@ def controller_class():
         "callback": lambda fn: fn, "_LOGGER": logging.getLogger(__name__),
         "EPS": 0.05, "PHASES": PHASES,
         "Charger": plan.Charger, "excesses": plan.excesses,
-        "plan_reductions": plan.plan_reductions, "reduction_context": plan.reduction_context,
+        "plan_reductions": plan.plan_reductions,
+        **{name: getattr(plan, name) for name in ("regulation_context", "plan_adjustments", "RecoveryCandidate", "plan_recovery")},
         "current_in_amp": amp,
         "simulator_charger_matches": lambda *args: True,
         "CONF_CURRENT_PREFIX": "current_", "CONF_THRESHOLD_PREFIX": "max_",
@@ -712,9 +713,65 @@ def test_custom_strategy_invalid_or_timeout_falls_back_to_safe_plan():
         controller.reduction_policy=lambda context: proposal
         await controller._run_once(5)
         await asyncio.gather(*tasks)
-        assert controller.reduction_policy is None
+        assert (controller.reduction_policy is None) == (proposal == "timeout")
         assert controller.pending
         assert all(p.target<=16 for p in controller.pending.values())
         assert any(e["event"]=="reduction_policy_error" for e in controller.audit)
-    for proposal in ({"charger_0":99},{"charger_0":11.3},"timeout"):
+    for proposal in ({"charger_0":99},{"charger_0":True},"timeout"):
         asyncio.run(run(proposal))
+
+
+def test_mixed_strategy_reduces_overloaded_l1_and_restores_independent_stable_l2():
+    async def run():
+        controller, hass, subs, _, tasks, _ = setup(2,limit=60)
+        controller._request_evaluation=lambda: None
+        async def executor(fn, *args):
+            return fn(*args)
+        hass.async_add_executor_job=executor
+        hass.states.set("number.charger_0",20)
+        hass.states.set("sensor.charger_0_l1",20)
+        hass.states.set("number.charger_1",8)
+        hass.states.set("sensor.charger_1_l1",0)
+        hass.states.set("sensor.charger_1_l2",8)
+        hass.states.set("sensor.installation_l1",40)
+        hass.states.set("sensor.installation_l2",20)
+        controller.runtime.snapshots["charger_1"]={"initial_current_a":24,"initial_command":"Charging"}
+        await controller._run_once(0)
+        assert not controller.pending
+        # While the other phase is becoming stable, a fresh overload must
+        # immediately trigger correction; no waiting on the 15 s timer.
+        hass.states.set("sensor.installation_l1",65)
+        calls=[]
+        def policy(context):
+            calls.append(context)
+            return {"charger_0":18.9,"charger_1":24}
+        controller.reduction_policy=policy
+        await controller._run_once(15)
+        assert len(calls)==1 and "mode" not in calls[0]
+        assert controller.pending["charger_0"].target == 15
+        assert controller.pending["charger_1"].action == "restore"
+        assert controller.pending["charger_1"].target == 24
+        assert len(controller.pending) == 2
+        await asyncio.gather(*tasks)
+    asyncio.run(run())
+
+
+def test_sudden_overload_interrupts_stability_wait_immediately():
+    async def run():
+        controller, hass, _, _, tasks, _ = setup(2,limit=60)
+        controller._request_evaluation=lambda: None
+        hass.states.set("number.charger_1",8)
+        hass.states.set("sensor.charger_1_l1",0)
+        hass.states.set("sensor.charger_1_l2",8)
+        hass.states.set("sensor.installation_l1",30)
+        hass.states.set("sensor.installation_l2",20)
+        controller.runtime.snapshots["charger_1"]={"initial_current_a":24,"initial_command":"Charging"}
+        await controller._run_once(0)
+        await controller._run_once(3)
+        assert not controller.pending
+        hass.states.set("sensor.installation_l1",65)
+        await controller._run_once(4)
+        assert controller.pending["charger_0"].action=="reduce"
+        assert "charger_1" not in controller.pending
+        await asyncio.gather(*tasks)
+    asyncio.run(run())

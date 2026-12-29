@@ -6,7 +6,7 @@ then the controller sends one command per changed charger in parallel.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil, floor
+from math import ceil, floor, isfinite
 from typing import Mapping
 
 PHASES = ("l1", "l2", "l3")
@@ -40,7 +40,7 @@ class Charger:
 class Decision:
     action: str  # reduce, restore, stop, or idle
     charger_id: str | None = None
-    target: float | None = None
+    target: int | None = None
     reason: str = ""
 
 
@@ -74,7 +74,7 @@ def decide(totals: Mapping[str, float | None],
         # before attempting to balance an overloaded installation.
         unmeasurable = sorted(
             (c for c in chargers if c.active and
-             (c.setpoint is None or any(v is None for v in c.currents.values()))),
+             (c.setpoint is None or any(c.currents.get(p) is None for p in PHASES))),
             key=lambda c: c.identifier,
         )
         if unmeasurable:
@@ -105,7 +105,7 @@ def decide(totals: Mapping[str, float | None],
     eligible = [c for c in chargers if c.active and c.original is not None
                 and c.setpoint is not None
                 and c.setpoint + EPS < min(c.original, c.maximum)
-                and all(v is not None for v in c.currents.values())]
+                and all(c.currents.get(p) is not None for p in PHASES)]
     eligible = [c for c in eligible if c.phases() and all(
         float(limits[p]) - float(totals[p]) >= recovery_margin - EPS
         for p in c.phases())]
@@ -125,8 +125,8 @@ def decide(totals: Mapping[str, float | None],
 class ReductionPlan:
     """Full target set after simulating all 1 A steps with re-ranking."""
 
-    targets: Mapping[str, float]
-    steps: tuple[tuple[str, str, float, float], ...]
+    targets: Mapping[str, int]
+    steps: tuple[tuple[str, str, float, int], ...]
     remaining: Mapping[str, float]
     stops: tuple[str, ...] = ()
 
@@ -156,6 +156,8 @@ def plan_reductions(
     A caller can pass reductions already dispatched but not yet reflected in
     meter readings in reserved to avoid sending unnecessary extra reductions.
     """
+    if proposal is not None and reserved:
+        raise ValueError("Supply projected currents or reserved reductions, not both a proposal and reserved")
     over = excesses(totals, limits)
     if any(v is None for v in over.values()):
         return ReductionPlan({}, (), {p: 0.0 for p in PHASES})
@@ -164,7 +166,7 @@ def plan_reductions(
     draws = {}
     reserved = reserved or {}
     for c in chargers:
-        if c.setpoint is None or not c.active or any(v is None for v in c.currents.values()):
+        if c.setpoint is None or not c.active or any(c.currents.get(p) is None for p in PHASES):
             continue
         already = max(0.0, float(reserved.get(c.identifier, 0.0)))
         projected[c.identifier] = float(c.setpoint) - already
@@ -176,9 +178,11 @@ def plan_reductions(
                 remaining[p] = max(0.0, remaining[p] - (before - after))
                 draws[c.identifier][p] = after
 
-    targets: dict[str, float] = {}
-    steps: list[tuple[str, str, float, float]] = []
-    stops = []
+    targets: dict[str, int] = {}
+    steps: list[tuple[str, str, float, int]] = []
+    stops = sorted(c.identifier for c in chargers if allow_stops and c.active
+                   and c.identifier not in unavailable_ids
+                   and (c.setpoint is None or any(c.currents.get(p) is None for p in PHASES))) if any(v > EPS for v in remaining.values()) else []
     def apply(sid, target, hot):
         before = projected[sid]
         projected[sid] = target
@@ -267,30 +271,157 @@ def plan_reductions(
     return ReductionPlan(targets, tuple(steps), remaining, tuple(stops))
 
 
-def reduction_context(*, totals, projected_totals, limits, planning_limits,
-                      chargers, projected, unavailable_ids, names, installation, pending):
-    """Versioned, JSON-compatible policy API; no Home Assistant objects.
+@dataclass(frozen=True)
+class RecoveryCandidate:
+    identifier: str
+    phases: tuple[str, ...]
+    setpoint: float
+    ceiling: int
+    demand: float
+    minimum: int
+    restart: bool = False
 
-    Positive surplus/availability is always relative to the operating target.
-    Hard limits are separately exposed. Forecasts include pending reductions.
-    All chargers are present, including inactive/unavailable/blocked ones.
+    def gain(self, target: int) -> float:
+        return self.minimum if self.restart else max(0.0, min(target, self.demand) - min(self.setpoint, self.demand))
+
+
+def regulation_context(*, totals, projected_totals, limits, planning_limits,
+                       chargers, projected, unavailable_ids, names, candidates=()):
+    """Immutable snapshot, with shortages and headroom on ALL three phases.
+    All ampere measurements are floats or null. Authorizations are integers.
+    No installation metadata or internal command/pace/demand information.
     """
     forecast = {c.identifier: c for c in projected}
-    phases = {}
-    for p in PHASES:
-        measured, expected, limit, target = totals[p], projected_totals[p], limits[p], planning_limits[p]
-        phases[p] = {"measured_a": measured, "projected_a": expected, "limit_a": limit,
-                     "target_a": target, "reduce_a": max(0, expected-target),
-                     "available_a": max(0, target-expected)}
-    return {"api_version": 1, "installation": dict(installation), "phases": phases,
-            "chargers": [
-                {"id": c.identifier, "name": names[c.identifier],
-                 "currents_a": dict(c.currents), "projected_a": dict(forecast[c.identifier].currents),
-                 "phases": list(forecast[c.identifier].phases()),
-                 "setpoint_a": c.setpoint, "memorized_a": c.original,
-                 "min_a": c.minimum, "max_a": c.maximum, "active": c.active,
-                 "pending": pending.get(c.identifier),
-                 "editable": (c.active and c.setpoint is not None
-                              and all(v is not None for v in c.currents.values())
-                              and c.identifier not in unavailable_ids)}
-                for c in chargers]}
+    recovery = {c.identifier: c for c in candidates}
+    return {"api_version": 2, "phases": {
+        p: {"measured_a": totals[p], "projected_a": projected_totals[p],
+            "limit_a": limits[p], "target_a": planning_limits[p],
+            "reduce_a": max(0, projected_totals[p]-planning_limits[p]),
+            "available_a": max(0, limits[p]-.7-projected_totals[p])}
+        for p in PHASES},
+        "chargers": [
+            {"id": c.identifier, "name": names[c.identifier],
+             "currents_a": {p: c.currents.get(p) for p in PHASES},
+             "projected_a": {p: forecast[c.identifier].currents.get(p) for p in PHASES},
+             "phases": list(recovery[c.identifier].phases if c.identifier in recovery else forecast[c.identifier].phases()),
+             "setpoint_a": floor(c.setpoint) if c.setpoint is not None else None,
+             "memorized_a": floor(c.original) if c.original is not None else None,
+             "min_a": ceil(c.minimum), "max_a": floor(c.maximum), "active": c.active,
+             "restart": c.identifier in recovery and recovery[c.identifier].restart,
+             "can_restore": c.identifier in recovery,
+             "editable": (c.identifier in recovery or
+                          (c.active and c.setpoint is not None
+                           and c.identifier not in unavailable_ids
+                           and all(c.currents.get(p) is not None for p in PHASES)))}
+            for c in chargers]}
+
+
+def normalize_target(target):
+    """Integer amperes, rounded DOWN; never parse strings, bool or NaN."""
+    if type(target) is int:
+        return target
+    if type(target) is float and isfinite(target):
+        return floor(target)
+    return None
+
+
+def split_proposal(context, proposal):
+    """Filter bad values individually; classify by current/nominal, not mode."""
+    if proposal is None:
+        return {}, {}, {}
+    if not isinstance(proposal, Mapping):
+        raise ValueError("Strategy must return a JSON object")
+    by_id = {c["id"]: c for c in context["chargers"]}
+    lower, upper, rejected = {}, {}, {}
+    hot = [p for p, d in context["phases"].items() if d["reduce_a"] > EPS]
+    for sid, value in proposal.items():
+        c = by_id.get(sid)
+        target = normalize_target(value)
+        if (c is None or not c["editable"] or target is None
+                or not c["min_a"] <= target <= c["max_a"]
+                or c["setpoint_a"] is None):
+            rejected[sid] = "invalid_target"
+        elif c["restart"]:
+            if c["memorized_a"] is not None and target <= c["memorized_a"]:
+                upper[sid] = target
+            else:
+                rejected[sid] = "invalid_restart"
+        elif target < c["setpoint_a"]:
+            if any(c["projected_a"][p] is not None and c["projected_a"][p] > target + EPS for p in hot):
+                lower[sid] = target
+            else:
+                rejected[sid] = "no_reduction_on_overloaded_phase"
+        elif target > c["setpoint_a"]:
+            if c["memorized_a"] is not None and target <= c["memorized_a"]:
+                upper[sid] = target
+            else:
+                rejected[sid] = "above_nominal"
+        # Equal targets are harmless no-ops.
+    return lower, upper, rejected
+
+
+def plan_recovery(candidates, margin, *, reserve, proposal=None):
+    """Prioritize valid user targets, then complete safe independent phases.
+
+    This is side-effect-free. One upward action per phase and round. The
+    candidate ceilings already enforce the 80% / +4 A pacing and nominal.
+    A prepared restart reserves its physical minimum, not a stale setpoint.
+    """
+    available = dict(margin)
+    claimed = set()
+    by_id = {c.identifier: c for c in candidates}
+    targets, rejected = {}, {}
+
+    def apply(c, target):
+        if (type(target) is not int or not c.minimum <= target <= c.ceiling
+                or (target != c.minimum if c.restart else target <= c.setpoint)):
+            return "invalid_target"
+        gain = c.gain(target)
+        if claimed.intersection(c.phases) or not all(available[p] + EPS >= gain + reserve for p in c.phases):
+            return "phase_budget_or_pacing"
+        targets[c.identifier] = target
+        claimed.update(c.phases)
+        for p in c.phases:
+            available[p] -= gain
+        return None
+
+    if proposal is not None:
+        if not isinstance(proposal, Mapping):
+            raise ValueError("Strategy must return a JSON object")
+        for sid, target in proposal.items():
+            c = by_id.get(sid)
+            error = "ineligible_charger" if c is None else apply(c, c.minimum if c.restart else min(c.ceiling, target))
+            if error:
+                rejected[sid] = error
+    for c in sorted(candidates, key=lambda c: (not c.restart, c.minimum if c.restart else c.setpoint,
+                                               -len(c.phases) if c.restart else len(c.phases), c.identifier)):
+        if c.identifier not in targets:
+            apply(c, c.ceiling)
+    return targets, rejected
+
+
+def plan_adjustments(context, projected_chargers, candidates, margin, *, reserve,
+                     proposal=None, unavailable_ids=frozenset(), stop_reserve=None):
+    """One final plan for both directions. Never spend an unconfirmed decrease.
+    Upward actions on independent stable phases may coexist with reductions.
+    """
+    lower, upper, rejected = split_proposal(context, proposal)
+    totals = {p: context["phases"][p]["projected_a"] for p in PHASES}
+    targets = {p: context["phases"][p]["target_a"] for p in PHASES}
+    if stop_reserve is None:
+        stop_reserve = {p: context["phases"][p]["limit_a"] - targets[p] for p in PHASES}
+    reduction = plan_reductions(totals, targets, projected_chargers,
+                                proposal=lower, unavailable_ids=unavailable_ids,
+                                allow_stops=True, stop_reserve=stop_reserve)
+    # A phase on which a reduction/stop is planned is not eligible for an
+    # increase in the same round. An unknown stop occupies all phases.
+    by_id = {c.identifier: c for c in projected_chargers}
+    affected = {p for p in PHASES if totals[p] > context["phases"][p]["limit_a"] + EPS}
+    for sid in set(reduction.targets) | set(reduction.stops):
+        c = by_id[sid]
+        affected.update(PHASES if any(c.currents.get(p) is None for p in PHASES) else c.phases())
+    eligible = [c for c in candidates if not affected.intersection(c.phases)
+                and c.identifier not in reduction.targets and c.identifier not in reduction.stops]
+    increases, extra = plan_recovery(eligible, margin, reserve=reserve, proposal=upper)
+    rejected.update(extra)
+    return reduction, increases, rejected
