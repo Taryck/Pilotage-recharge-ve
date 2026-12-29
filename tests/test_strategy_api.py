@@ -127,3 +127,37 @@ def test_documented_complete_templates_compile_under_current_contract():
     for template in templates:
         result=catalog.compile_source(template)(ctx)
         assert isinstance(result,dict)
+
+
+def test_public_contract_without_redundant_flags_and_restart_protection():
+    cs = [
+        planner.Charger('active', currents(8, ('l1',)), 8, 6, 32, 24),
+        planner.Charger('paused', currents(0), 6, 6, 32, 24, False),
+        planner.Charger('finished', currents(0), 6, 6, 32, None, False),
+        planner.Charger('waiting', currents(8, ('l3',)), 8, 6, 32, 24),
+    ]
+    limits=currents(60)
+    totals={'l1':8., 'l2':0., 'l3':8.}
+    topology={'active':('l1',), 'paused':('l2',), 'finished':('l3',), 'waiting':('l3',)}
+    candidates=[planner.RecoveryCandidate('active',('l1',),8,16,24,6),
+                planner.RecoveryCandidate('paused',('l2',),6,6,6,6,True)]
+    ctx=planner.regulation_context(projected_totals=totals,limits=limits,projected=cs,
+                topology=topology, unavailable_ids={'waiting'}, names={c.identifier:c.identifier for c in cs},
+                candidates=candidates)
+    assert ctx['api_version']==1
+    rows={c['id']:c for c in ctx['chargers']}
+    assert all(set(c)=={'id','name','currents_a','phases','setpoint_a','memorized_a','min_a','max_a','active','editable'} for c in rows.values())
+    assert rows['active']['editable'] and rows['paused']['editable']
+    assert not rows['finished']['editable'] and not rows['waiting']['editable']
+    assert rows['paused']['currents_a']==currents(0) and rows['paused']['phases']==['l2']
+    # The user uses the existing fields; the controller owns restart eligibility.
+    for name in catalog.EXAMPLES:
+        proposed=catalog.compile_source(catalog.example_source(name))(ctx)
+        assert proposed=={'paused':6,'active':24}
+        low, high, rejected=planner.plan_adjustments(ctx,cs,candidates,{'l1':52,'l2':60,'l3':52},
+                reserve=0,proposal={**proposed,'finished':6,'waiting':16})
+        assert not low.targets and high=={'paused':6,'active':16}
+        assert set(rejected)=={'finished','waiting'}
+    # A proposal on an inactive charger cannot itself create restart eligibility.
+    _, upper, rejected=planner.split_proposal(ctx,{'paused':6})
+    assert not upper and rejected=={'paused':'invalid_restart'}

@@ -294,6 +294,7 @@ def regulation_context(*, projected_totals, limits, projected, unavailable_ids, 
     """
     recovery = {c.identifier: c for c in candidates}
     topology = topology or {}
+    hot = {p for p in PHASES if projected_totals[p] > floor(limits[p])}
     return {"api_version": 1, "phases": {
         p: {"currents_a": float(projected_totals[p]), "limit_a": floor(limits[p]),
             "reduce_a": ceil(max(0., projected_totals[p]-floor(limits[p]))),
@@ -307,12 +308,12 @@ def regulation_context(*, projected_totals, limits, projected, unavailable_ids, 
              "setpoint_a": floor(c.setpoint) if c.setpoint is not None else None,
              "memorized_a": floor(c.original) if c.original is not None else None,
              "min_a": ceil(c.minimum), "max_a": floor(c.maximum), "active": c.active,
-             "restart": c.identifier in recovery and recovery[c.identifier].restart,
-             "can_restore": c.identifier in recovery,
              "editable": (c.identifier in recovery or
                           (c.active and c.setpoint is not None
                            and c.identifier not in unavailable_ids
-                           and all(c.currents.get(p) is not None for p in PHASES)))}
+                           and all(c.currents.get(p) is not None for p in PHASES)
+                           and c.setpoint > ceil(c.minimum)
+                           and any(c.currents[p] > ceil(c.minimum) for p in hot)))}
             for c in projected]}
 
 
@@ -325,7 +326,7 @@ def normalize_target(target):
     return None
 
 
-def split_proposal(context, proposal):
+def split_proposal(context, proposal, candidates=()):
     """Filter bad values individually; classify by current/nominal, not mode."""
     if proposal is None:
         return {}, {}, {}
@@ -333,6 +334,7 @@ def split_proposal(context, proposal):
         raise ValueError("Strategy must return a JSON object")
     by_id = {c["id"]: c for c in context["chargers"]}
     lower, upper, rejected = {}, {}, {}
+    recovery = {c.identifier: c for c in candidates}
     hot = [p for p, d in context["phases"].items() if d["reduce_a"] > EPS]
     for sid, value in proposal.items():
         c = by_id.get(sid)
@@ -341,8 +343,9 @@ def split_proposal(context, proposal):
                 or not c["min_a"] <= target <= c["max_a"]
                 or c["setpoint_a"] is None):
             rejected[sid] = "invalid_target"
-        elif c["restart"]:
-            if c["can_restore"] and c["memorized_a"] is not None and target <= c["memorized_a"]:
+        elif not c["active"]:
+            if (sid in recovery and recovery[sid].restart and c["memorized_a"] is not None
+                    and target <= c["memorized_a"]):
                 upper[sid] = target
             else:
                 rejected[sid] = "invalid_restart"
@@ -352,7 +355,7 @@ def split_proposal(context, proposal):
             else:
                 rejected[sid] = "no_reduction_on_overloaded_phase"
         elif target > c["setpoint_a"]:
-            if c["can_restore"] and c["memorized_a"] is not None and target <= c["memorized_a"]:
+            if sid in recovery and c["memorized_a"] is not None and target <= c["memorized_a"]:
                 upper[sid] = target
             else:
                 rejected[sid] = "above_nominal"
@@ -405,7 +408,7 @@ def plan_adjustments(context, projected_chargers, candidates, margin, *, reserve
     """One final plan for both directions. Never spend an unconfirmed decrease.
     Upward actions on independent stable phases may coexist with reductions.
     """
-    lower, upper, rejected = split_proposal(context, proposal)
+    lower, upper, rejected = split_proposal(context, proposal, candidates)
     totals = {p: context["phases"][p]["currents_a"] for p in PHASES}
     targets = {p: context["phases"][p]["limit_a"] for p in PHASES}
     if stop_reserve is None:

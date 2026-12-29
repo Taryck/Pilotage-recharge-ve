@@ -360,7 +360,7 @@ class LoadController:
             # A physical vehicle need not draw its full authorization. Only
             # reconcile a lower observed draw after a bounded stable period.
             if (now is not None and pending.steady_since is not None
-                    and now - pending.steady_since >= max(5., self._recovery_delay())
+                    and now >= pending.steady_since + max(5., self._recovery_delay())
                     and any(v > EPS for v in measured.values())
                     and all(measured[p] <= target + PHYSICAL_TOLERANCE for p, target in expected.items())):
                 return True
@@ -809,7 +809,7 @@ class LoadController:
                     self._phase_normal_since[p] = self._normal_since if self._normal_since is not None else now
                 elif self._phase_normal_since[p] is None:
                     self._phase_normal_since[p] = now
-                if now - self._phase_normal_since[p] >= self._recovery_delay() and now >= self._next_recovery_at:
+                if now >= self._phase_normal_since[p] + self._recovery_delay() and now >= self._next_recovery_at:
                     stable.add(p)
         if urgent or unsettled:
             self._normal_since = None

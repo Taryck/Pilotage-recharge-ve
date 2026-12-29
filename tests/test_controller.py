@@ -499,7 +499,8 @@ def test_recovery_is_paced_globally_and_interrupted_by_overload():
             hass.states.set("sensor."+sid+"_l1", 8)
             controller.runtime.snapshots[sid] = {"initial_current_a": 16, "initial_command": "Charging"}
         hass.states.set("sensor.installation_l1", 16)
-        now = asyncio.get_running_loop().time()
+        # This fractional timestamp crosses a floating-point boundary at +15 s.
+        now = 123.123
         await controller._run_once(now)
         await controller._run_once(now+14)
         assert not controller.pending

@@ -167,7 +167,7 @@ def evaluate_case(case, proposed, reserve=0.0):
     ctx, chargers, candidates, margin, scenario = case
     limits = {p: ctx['phases'][p]['limit_a'] for p in PHASES}
     totals = {p: ctx['phases'][p]['currents_a'] for p in PHASES}
-    lower, upper, _ = split_proposal(ctx, proposed)
+    lower, upper, _ = split_proposal(ctx, proposed, candidates)
     plan, increases, rejected = plan_adjustments(ctx, chargers, candidates, margin, reserve=reserve, proposal=proposed)
     reference, reference_up, _ = plan_adjustments(ctx, chargers, candidates, margin, reserve=reserve)
     by_id = {c.identifier:c for c in candidates}

@@ -6,7 +6,7 @@ description: Équilibrer les intensités par borne par pas de 1 A, privilégier 
 {%- for p in phases -%}
   {%- set ns.remaining = ns.remaining + [[p, [0, phases[p].currents_a - phases[p].limit_a] | max]] -%}
 {%- endfor -%}
-{%- for c in chargers if c.editable -%}
+{%- for c in chargers if c.editable and c.active -%}
   {%- set ns.rows = ns.rows + [[c.id, {"c": c, "setpoint": c.setpoint_a, "draws": c.currents_a}]] -%}
 {%- endfor -%}
 {%- set ns.rows = dict(ns.rows) -%}
@@ -59,15 +59,15 @@ description: Équilibrer les intensités par borne par pas de 1 A, privilégier 
     {%- set ns.budget = ns.budget + [[p, phases[p].available_a]] -%}
   {%- endfor -%}
   {%- set ns.budget = dict(ns.budget) -%}
-  {%- for c in chargers if c.can_restore -%}
-    {%- set ordered.items = ordered.items + [[0 if c.restart else 1, c.min_a if c.restart else c.setpoint_a, -(c.phases | length) if c.restart else c.phases | length, c.id, c]] -%}
+  {%- for c in chargers if c.editable and c.memorized_a is not none and (not c.active or c.setpoint_a < [c.max_a, c.memorized_a] | min) -%}
+    {%- set ordered.items = ordered.items + [[0 if not c.active else 1, c.min_a if not c.active else c.setpoint_a, -(c.phases | length) if not c.active else c.phases | length, c.id, c]] -%}
   {%- endfor -%}
   {%- for item in ordered.items | sort -%}
     {%- if not budget_ok() -%}{%- break -%}{%- endif -%}
     {%- set c = item[4] -%}
-    {%- set target = c.min_a if c.restart else [c.max_a, c.memorized_a] | min -%}
+    {%- set target = c.min_a if not c.active else [c.max_a, c.memorized_a] | min -%}
     {# The fallback clamps the requested nominal to the safe current-cycle ceiling. #}
-    {%- set gain = c.min_a if c.restart else 1 -%}
+    {%- set gain = c.min_a if not c.active else 1 -%}
     {%- set can = namespace(ok=true) -%}
     {%- for p in c.phases -%}
       {%- if p in ns.claimed or phases[p].reduce_a > eps or gain > ns.budget[p] + eps -%}{%- set can.ok = false -%}{%- endif -%}

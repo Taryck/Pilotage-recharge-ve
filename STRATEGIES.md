@@ -91,11 +91,22 @@ Ne pas confondre 1 A de changement de consigne et 1 A réellement libéré.
 | `memorized_a` | Integer ou null | Autorisation nominale sauvegardée avant bridage, en lecture seule. |
 | `min_a`, `max_a` | Integer | Limites matérielles de consigne (A). |
 | `active` | Booléen | Borne en état de charge. |
-| `editable` | Booléen | Une modification est autorisée dans ce cycle, après contrôle des mesures et des commandes en cours. |
-| `can_restore` | Booléen | Le moteur a autorisé une candidature à la hausse (stabilité, confirmation, nominal, phase et capacité). Ce n'est pas une commande ni une garantie que toute hausse proposée sera appliquée. |
-| `restart` | Booléen | Borne arrêtée par l'automate et candidate au redémarrage **dans ce cycle**. Proposer le minimum matériel ; le moteur prépare la consigne puis redémarre la borne. Toujours false pour une borne simplement inactive ou terminée. |
+| `editable` | Booléen | Une modification de consigne est possible dans ce cycle (baisse utile ou reprise admissible). Le moteur vérifie encore le sens, la marge et la cadence. |
 
-Le contrôleur ne transmet pas les commandes en attente, la demande du VE ou le
+Les flags de reprise et de redémarrage ne sont pas exposés : les valeurs
+existantes suffisent. Pour une hausse, sélectionner une borne `editable`
+avec un `memorized_a` non nul (non null en JSON) et :
+
+- si `active` : `setpoint_a < min(memorized_a, max_a)` ;
+- sinon : proposer `min_a` (même si la consigne est déjà égale au minimum).
+
+Une borne inactive simplement terminée, débranchée ou arrêtée par l'utilisateur
+n'est jamais rendue éditable pour un redémarrage. Le contrôleur vérifie
+en interne que la borne a été arrêtée par l'automate et que toutes ses phases
+peuvent accepter son minimum. Seul le calculateur interprète la proposition
+comme une reprise ou un démarrage et le contrôleur émet les commandes.
+
+Le contrôleur ne transmet pas les commandes en attente, les indicateurs internes de reprise, la demande du VE ou le
 plafond interne de remontée. Les valeurs sont immuables pendant le rendu ;
 le nominal est en lecture seule.
 
@@ -110,9 +121,9 @@ le nominal est en lecture seule.
     "l3": {"currents_a": 59.7, "limit_a": 60, "reduce_a": 0, "available_a": 0}
   },
   "chargers": [
-    {"id":"a","name":"Borne L1","currents_a":{"l1":20.1,"l2":0.0,"l3":0.0},"phases":["l1"],"setpoint_a":20,"memorized_a":null,"min_a":6,"max_a":32,"active":true,"editable":true,"can_restore":false,"restart":false},
-    {"id":"b","name":"Borne L2","currents_a":{"l1":0.0,"l2":8.1,"l3":0.0},"phases":["l2"],"setpoint_a":8,"memorized_a":24,"min_a":6,"max_a":32,"active":true,"editable":true,"can_restore":true,"restart":false},
-    {"id":"c","name":"Borne arrêtée L3","currents_a":{"l1":0.0,"l2":0.0,"l3":0.0},"phases":["l3"],"setpoint_a":6,"memorized_a":32,"min_a":6,"max_a":32,"active":false,"editable":false,"can_restore":false,"restart":false}
+    {"id":"a","name":"Borne L1","currents_a":{"l1":20.1,"l2":0.0,"l3":0.0},"phases":["l1"],"setpoint_a":20,"memorized_a":null,"min_a":6,"max_a":32,"active":true,"editable":true},
+    {"id":"b","name":"Borne L2","currents_a":{"l1":0.0,"l2":8.1,"l3":0.0},"phases":["l2"],"setpoint_a":8,"memorized_a":24,"min_a":6,"max_a":32,"active":true,"editable":true},
+    {"id":"c","name":"Borne arrêtée L3","currents_a":{"l1":0.0,"l2":0.0,"l3":0.0},"phases":["l3"],"setpoint_a":6,"memorized_a":32,"min_a":6,"max_a":32,"active":false,"editable":false}
   ]
 }
 ```
@@ -182,9 +193,9 @@ description: Demander un ampère de plus sur une borne éligible.
 Le repli vérifie le nominal, la marge et la cadence.
 #}
 {% set ns = namespace(targets=[]) %}
-{% for c in chargers if c.can_restore %}
-  {% set target = c.min_a if c.restart else [c.setpoint_a + 1, c.memorized_a, c.max_a] | min %}
-  {% set gain = c.min_a if c.restart else target - c.setpoint_a %}
+{% for c in chargers if c.editable and c.memorized_a is not none and (not c.active or c.setpoint_a < [c.max_a, c.memorized_a] | min) %}
+  {% set target = c.min_a if not c.active else [c.setpoint_a + 1, c.memorized_a, c.max_a] | min %}
+  {% set gain = c.min_a if not c.active else target - c.setpoint_a %}
   {% set ok = namespace(value=true) %}
   {% for p in c.phases %}
     {% if phases[p].available_a < gain %}{% set ok.value = false %}{% endif %}
@@ -214,8 +225,10 @@ indépendantes autorisées. Le moteur commande lui-même la borne.
 3. Nombre fini, arrondi à l'inférieur (`12.9 → 12`), chaînes, booléens,
    NaN et infinis rejetés. Minimum/maximum vérifiés après arrondi.
 4. Baisse uniquement si elle réduit un excès effectif sur au moins une phase.
-5. Hausse uniquement si `can_restore`, sans dépasser le nominal mémorisé
-   ni le maximum ; plafonnement par le moteur. Redémarrage via minimum.
+5. Hausse uniquement si la borne est éditable, possède un nominal mémorisé
+   et satisfait les contrôles internes de reprise. Ne pas dépasser le nominal
+   ni le maximum ; plafonnement par le moteur. Pour une borne inactive,
+   seul un redémarrage autorisé par le moteur peut être réalisé, au minimum.
 6. Budget cumulatif pour toutes les phases concernées : deux mono demandant
    +4 A sur la même phase avec 6 A disponibles ne peuvent l'obtenir toutes deux.
 7. Aucune hausse pendant une attente physique, sur une phase affectée par

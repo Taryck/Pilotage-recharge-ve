@@ -8,7 +8,7 @@ Documentation : [Architecture](ARCHITECTURE.md) · [Contrat et exemples de strat
 
 ## Version 0.5.10
 
-- Contrat JSON v1 : uniquement `currents_a` (courants effectifs décimaux), limites et consignes entières ; réduction arrondie au supérieur et marge à l'inférieur. Aucun `target_a` séparé.
+- Contrat JSON v1 : uniquement `currents_a` (courants effectifs décimaux), limites et consignes entières ; réduction arrondie au supérieur et marge à l'inférieur. Aucun `target_a` séparé, ni indicateurs redondants de reprise/redémarrage : les conditions internes sont vérifiées par le moteur.
 - Limite stricte déjà fournie par l'utilisateur ; aucune marge de dépassement, aucune réserve fixe de 0,7 A. Cible : entre limite − 1 A et limite lorsque matériellement possible.
 - Pas de remontée pendant une commande ou une rampe en attente ; dépassement prévisionnel traité immédiatement. Confirmation physique des hausses et des baisses.
 - En absence d'augmentation possible, pas de nouveau rendu Jinja avant une variation cumulée d'au moins 1 A ou un changement significatif de configuration/état.
