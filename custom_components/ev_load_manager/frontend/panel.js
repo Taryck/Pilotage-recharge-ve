@@ -1,6 +1,6 @@
 /* Native Home Assistant admin panel. No external JS, fonts or chart CDN. */
 const DOMAIN = "ev_load_manager";
-const VERSION = "0.5.8";
+const VERSION = "0.5.9";
 const CONFIG_URL = "/config/integrations/integration/ev_load_manager";
 const PHASES = ["l1", "l2", "l3"];
 const WORDS = {
