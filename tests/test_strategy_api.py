@@ -1,4 +1,4 @@
-"""Strategy API v2: built-in parity, partial rejection, catalogue, offline tests."""
+"""Strategy API v1: built-in parity, partial rejection, catalogue, offline tests."""
 import importlib
 from pathlib import Path
 import sys
@@ -6,7 +6,7 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1] / 'custom_components' / 'ev_load_manager'
-package = ModuleType('strategy_v2_tests')
+package = ModuleType('strategy_api_tests')
 package.__path__ = [str(ROOT)]
 sys.modules[package.__name__] = package
 planner = importlib.import_module(package.__name__ + '.planner')
@@ -43,7 +43,7 @@ def test_catalogue_many_one_active_and_delete():
 
 def test_partial_rejection_and_residual_completion():
     cs = [planner.Charger('a', currents(24),24,6,32), planner.Charger('b',currents(24),24,6,32)]
-    ctx = planner.regulation_context(totals=currents(48),projected_totals=currents(48), limits=currents(40),planning_limits=currents(40),chargers=cs,projected=cs,unavailable_ids=set(),names={'a':'A','b':'B'})
+    ctx = planner.regulation_context(projected_totals=currents(48), limits=currents(40),projected=cs,unavailable_ids=set(),names={'a':'A','b':'B'})
     accepted,upper,rejected = planner.split_proposal(ctx, {'a':22.9,'b':100,'unknown':6})
     assert accepted == {'a':22} and len(rejected) == 2
     result = planner.plan_reductions(currents(48),currents(40),cs,proposal=accepted)
@@ -52,9 +52,9 @@ def test_partial_rejection_and_residual_completion():
 
 def test_balanced_example_matches_python_for_three_stations():
     chargers = [planner.Charger(sid,currents(a),a,6,48) for sid,a in [('a',32),('b',24),('c',16)]]
-    context = planner.regulation_context(totals=currents(72),projected_totals=currents(72),limits=currents(60),planning_limits=currents(59.3),chargers=chargers,projected=chargers,unavailable_ids=set(),names={c.identifier:c.identifier for c in chargers})
+    context = planner.regulation_context(projected_totals=currents(72),limits=currents(60),projected=chargers,unavailable_ids=set(),names={c.identifier:c.identifier for c in chargers})
     balanced = catalog.compile_source(catalog.example_source('optimisation_maximale'))(context)
-    assert balanced == planner.plan_reductions(currents(72),currents(59.3),chargers).targets
+    assert balanced == planner.plan_reductions(currents(72),currents(60),chargers).targets
     assert catalog.compile_source(catalog.example_source('gros_consommateurs'))(context) == balanced
 
 
@@ -82,8 +82,8 @@ def test_random_configured_parking_both_directions(name,seed):
             ctx,cs, candidates, margin, scenario = case
             proposed = policy(ctx)
             if scenario=='reduce':
-                totals = {p:ctx['phases'][p]['projected_a'] for p in PHASES}
-                limits = {p:ctx['phases'][p]['target_a'] for p in PHASES}
+                totals = {p:ctx['phases'][p]['currents_a'] for p in PHASES}
+                limits = {p:ctx['phases'][p]['limit_a'] for p in PHASES}
                 assert proposed == planner.plan_reductions(totals,limits,cs).targets
 
 
@@ -92,8 +92,7 @@ def test_largest_total_three_phase_reduced_before_32_amp_mono():
         planner.Charger('tri',currents(16),16,6,48)]
     totals={'l1':48,'l2':16,'l3':16}
     limits={'l1':47,'l2':60,'l3':60}
-    ctx=planner.regulation_context(totals=totals,projected_totals=totals,limits=limits,planning_limits=limits,
-        chargers=cs,projected=cs,unavailable_ids=set(),names={c.identifier:c.identifier for c in cs})
+    ctx=planner.regulation_context(projected_totals=totals,limits=limits,projected=cs,unavailable_ids=set(),names={c.identifier:c.identifier for c in cs})
     assert catalog.compile_source(catalog.example_source('gros_consommateurs'))(ctx)=={'tri':15}
 
 
@@ -103,8 +102,7 @@ def test_mixed_plan_independent_phases_and_clamped_fractional_targets():
     totals={'l1':65,'l2':20,'l3':12}
     limits=currents(60)
     candidates=[planner.RecoveryCandidate('mono2',('l2',),8,12,24,6)]
-    ctx=planner.regulation_context(totals=totals,projected_totals=totals,limits=limits,planning_limits=limits,
-        chargers=cs,projected=cs,unavailable_ids=set(),names={c.identifier:c.identifier for c in cs},candidates=candidates)
+    ctx=planner.regulation_context(projected_totals=totals,limits=limits,projected=cs,unavailable_ids=set(),names={c.identifier:c.identifier for c in cs},candidates=candidates)
     low, high, rejected=planner.plan_adjustments(ctx,cs,candidates,{'l1':-5,'l2':40,'l3':48},reserve=.7,proposal={'mono1':18.9,'mono2':24.9})
     assert low.targets=={'mono1':15} and high=={'mono2':12} and not rejected
     assert all(type(target) is int for target in [*low.targets.values(),*high.values()])
@@ -116,3 +114,16 @@ def test_unmeasurable_active_charger_is_stopped_in_planner():
     assert plan.stops==('unknown',)
     with pytest.raises(ValueError):
         planner.plan_reductions(currents(70),currents(60),[c],reserved={'unknown':1},proposal={})
+
+
+def test_documented_complete_templates_compile_under_current_contract():
+    doc=(ROOT.parents[1]/"STRATEGIES.md").read_text()
+    import re
+    snippets=re.findall(r"```jinja\n(.*?)\n```",doc,re.S)
+    ctx=planner.regulation_context(projected_totals=currents(61),limits=currents(60),
+          projected=[planner.Charger('a',currents(16),16,6,32)],unavailable_ids=set(),names={'a':'A'})
+    templates=[snippet for snippet in snippets if snippet.startswith("{# title:")]
+    assert len(templates)>=3
+    for template in templates:
+        result=catalog.compile_source(template)(ctx)
+        assert isinstance(result,dict)

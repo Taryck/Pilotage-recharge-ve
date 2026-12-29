@@ -2,12 +2,12 @@
 description: Classer les bornes selon la somme de leurs intensités prévisionnelles sur L1, L2 et L3. Réduire de 1 A la plus gourmande qui peut soulager une phase surchargée, recalculer la somme, répéter. Une triphasée à 16 A (48 A cumulés) précède une monophasée à 32 A. En reprise, privilégier redémarrages et gros consommateurs selon la marge. Le repli sécurise et complète.
 #}
 {%- set ns = namespace(targets=[], rows=[], remaining=[], budget=[], claimed=[]) -%}
-{%- set eps = 0.00001 -%}
+{%- set eps = 0.000000001 -%}
 {%- for p in phases -%}
-  {%- set ns.remaining = ns.remaining + [[p, phases[p].reduce_a]] -%}
+  {%- set ns.remaining = ns.remaining + [[p, [0, phases[p].currents_a - phases[p].limit_a] | max]] -%}
 {%- endfor -%}
 {%- for c in chargers if c.editable -%}
-  {%- set ns.rows = ns.rows + [[c.id, {"c": c, "setpoint": c.setpoint_a, "draws": c.projected_a}]] -%}
+  {%- set ns.rows = ns.rows + [[c.id, {"c": c, "setpoint": c.setpoint_a, "draws": c.currents_a}]] -%}
 {%- endfor -%}
 {%- set ns.rows = dict(ns.rows) -%}
 {%- set ns.remaining = dict(ns.remaining) -%}
@@ -63,7 +63,7 @@ description: Classer les bornes selon la somme de leurs intensités prévisionne
   {%- endfor -%}
   {%- set ns.budget = dict(ns.budget) -%}
   {%- for c in chargers if c.can_restore -%}
-    {%- set ordered.items = ordered.items + [[0 if c.restart else 1, c.min_a if c.restart else -(c.projected_a.values() | sum), -(c.phases | length) if c.restart else c.phases | length, c.id, c]] -%}
+    {%- set ordered.items = ordered.items + [[0 if c.restart else 1, c.min_a if c.restart else -(c.currents_a.values() | sum), -(c.phases | length) if c.restart else c.phases | length, c.id, c]] -%}
   {%- endfor -%}
   {%- for item in ordered.items | sort -%}
     {%- if not budget_ok() -%}{%- break -%}{%- endif -%}

@@ -11,7 +11,7 @@ from typing import Mapping
 
 PHASES = ("l1", "l2", "l3")
 
-EPS = 0.00001
+EPS = 0.000000001
 
 
 @dataclass(frozen=True)
@@ -285,25 +285,25 @@ class RecoveryCandidate:
         return self.minimum if self.restart else max(0.0, min(target, self.demand) - min(self.setpoint, self.demand))
 
 
-def regulation_context(*, totals, projected_totals, limits, planning_limits,
-                       chargers, projected, unavailable_ids, names, candidates=()):
-    """Immutable snapshot, with shortages and headroom on ALL three phases.
-    All ampere measurements are floats or null. Authorizations are integers.
-    No installation metadata or internal command/pace/demand information.
+def regulation_context(*, projected_totals, limits, projected, unavailable_ids, names,
+                       candidates=(), topology=None):
+    """The strategy sees ONE set of effective currents, never raw telemetry.
+    
+    Currents are real numbers; limits and available/reduction steps are whole A.
+    Connected phases are preserved for zero-current/restart cases.
     """
-    forecast = {c.identifier: c for c in projected}
     recovery = {c.identifier: c for c in candidates}
-    return {"api_version": 2, "phases": {
-        p: {"measured_a": totals[p], "projected_a": projected_totals[p],
-            "limit_a": limits[p], "target_a": planning_limits[p],
-            "reduce_a": max(0, projected_totals[p]-planning_limits[p]),
-            "available_a": max(0, limits[p]-.7-projected_totals[p])}
+    topology = topology or {}
+    return {"api_version": 1, "phases": {
+        p: {"currents_a": float(projected_totals[p]), "limit_a": floor(limits[p]),
+            "reduce_a": ceil(max(0., projected_totals[p]-floor(limits[p]))),
+            "available_a": floor(max(0., floor(limits[p])-projected_totals[p]))}
         for p in PHASES},
         "chargers": [
             {"id": c.identifier, "name": names[c.identifier],
-             "currents_a": {p: c.currents.get(p) for p in PHASES},
-             "projected_a": {p: forecast[c.identifier].currents.get(p) for p in PHASES},
-             "phases": list(recovery[c.identifier].phases if c.identifier in recovery else forecast[c.identifier].phases()),
+             "currents_a": {p: float(c.currents[p]) if c.currents.get(p) is not None else None for p in PHASES},
+             "phases": list(recovery[c.identifier].phases if c.identifier in recovery else
+                            topology.get(c.identifier) or c.phases()),
              "setpoint_a": floor(c.setpoint) if c.setpoint is not None else None,
              "memorized_a": floor(c.original) if c.original is not None else None,
              "min_a": ceil(c.minimum), "max_a": floor(c.maximum), "active": c.active,
@@ -313,7 +313,7 @@ def regulation_context(*, totals, projected_totals, limits, planning_limits,
                           (c.active and c.setpoint is not None
                            and c.identifier not in unavailable_ids
                            and all(c.currents.get(p) is not None for p in PHASES)))}
-            for c in chargers]}
+            for c in projected]}
 
 
 def normalize_target(target):
@@ -342,17 +342,17 @@ def split_proposal(context, proposal):
                 or c["setpoint_a"] is None):
             rejected[sid] = "invalid_target"
         elif c["restart"]:
-            if c["memorized_a"] is not None and target <= c["memorized_a"]:
+            if c["can_restore"] and c["memorized_a"] is not None and target <= c["memorized_a"]:
                 upper[sid] = target
             else:
                 rejected[sid] = "invalid_restart"
         elif target < c["setpoint_a"]:
-            if any(c["projected_a"][p] is not None and c["projected_a"][p] > target + EPS for p in hot):
+            if any(c["currents_a"][p] is not None and c["currents_a"][p] > target + EPS for p in hot):
                 lower[sid] = target
             else:
                 rejected[sid] = "no_reduction_on_overloaded_phase"
         elif target > c["setpoint_a"]:
-            if c["memorized_a"] is not None and target <= c["memorized_a"]:
+            if c["can_restore"] and c["memorized_a"] is not None and target <= c["memorized_a"]:
                 upper[sid] = target
             else:
                 rejected[sid] = "above_nominal"
@@ -406,10 +406,10 @@ def plan_adjustments(context, projected_chargers, candidates, margin, *, reserve
     Upward actions on independent stable phases may coexist with reductions.
     """
     lower, upper, rejected = split_proposal(context, proposal)
-    totals = {p: context["phases"][p]["projected_a"] for p in PHASES}
-    targets = {p: context["phases"][p]["target_a"] for p in PHASES}
+    totals = {p: context["phases"][p]["currents_a"] for p in PHASES}
+    targets = {p: context["phases"][p]["limit_a"] for p in PHASES}
     if stop_reserve is None:
-        stop_reserve = {p: context["phases"][p]["limit_a"] - targets[p] for p in PHASES}
+        stop_reserve = dict.fromkeys(PHASES, 0.)
     reduction = plan_reductions(totals, targets, projected_chargers,
                                 proposal=lower, unavailable_ids=unavailable_ids,
                                 allow_stops=True, stop_reserve=stop_reserve)

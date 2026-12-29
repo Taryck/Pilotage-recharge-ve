@@ -32,11 +32,9 @@ EPS = 0.05
 PHYSICAL_TOLERANCE = 0.4
 RECOVERY_STABLE_SECONDS = 15.0
 RECOVERY_INTERVAL_SECONDS = 10.0
-RECOVERY_HEADROOM_A = 0.7
-SIMULATION_RESERVE_A = 0.7
+RECOVERY_HEADROOM_A = 0.0
 RECOVERY_MAX_STEP_A = 4
 RECOVERY_FAST_FRACTION = 0.8
-SIMULATOR_NOISE_A = 0.35
 OVERLOAD_REMINDER_SECONDS = 30.0
 PHYSICAL_MAX_WAIT_SECONDS = 90.0
 
@@ -56,6 +54,8 @@ class Pending:
     entity_confirmed: bool = False
     service_error: str | None = None
     command_id: int | None = None
+    steady_since: float | None = None
+    steady_readings: dict[str, float | None] | None = None
 
 
 def _number(hass: HomeAssistant, entity_id: str | None) -> float | None:
@@ -97,6 +97,7 @@ class LoadController:
         self._normal_since: float | None = None
         self._phase_normal_since = {}
         self._next_recovery_at = 0.0
+        self._failed_recovery = None
         self._residual = None
         self._last_residual_report = 0.0
         self._sequence = 0
@@ -311,17 +312,60 @@ class LoadController:
         return {p: self._read_current(sub.data.get(f"{CONF_CURRENT_PREFIX}{p}"))
                 if sub.data.get(f"{CONF_CURRENT_PREFIX}{p}") else 0.0 for p in PHASES}
 
-    def _acknowledged(self, sub, pending: Pending) -> bool:
+    def _upward_expected(self, sub, pending):
+        """Expected upper draw on connected phases; not an installation limit."""
+        attrs = self._sim_attributes(sub)
+        target = float(pending.target) if pending.action == "restore" else _number(self.hass, sub.data[CONF_SETPOINT])
+        if target is None:
+            return {}
+        demand = attrs.get("simulator_vehicle_demand_a")
+        if isinstance(demand, (int, float)) and isfinite(demand):
+            target = min(target, demand)
+            expected = attrs.get("simulator_expected_draw_a")
+            if isinstance(expected, (int, float)) and isfinite(expected) and expected > 0:
+                target = min(target, expected)
+        used = attrs.get("simulator_active_phases")
+        if not used:
+            previous = pending.measured_at_send or {}
+            if pending.action == "start":
+                previous = self.runtime.snapshots.get(sub.subentry_id, {}).get("initial_phase_currents_a") or previous
+            used = [p for p in PHASES if (previous.get(p) or 0) > EPS]
+            if not used:
+                used = [p for p in PHASES if (self._measured(sub).get(p) or 0) > EPS]
+        return {p: target for p in used if p in PHASES}
+
+    def _acknowledged(self, sub, pending: Pending, now=None) -> bool:
         if not self._entity_acknowledged(sub, pending):
             return False
-        if pending.action not in ("reduce", "stop"):
-            return True
-        # Confirm the authorization, then the actual ceiling. A vehicle
-        # drawing 14 A under a 16 A authorization can satisfy 10 A at 10 A,
-        # not at 8 A. A ramp or a taper need never draw the previous setpoint.
-        target = 0.0 if pending.action == "stop" else float(pending.target)
-        return all(v is not None and abs(v) <= target + PHYSICAL_TOLERANCE
-                   for v in self._measured(sub).values())
+        if pending.action == "prepare_restart":
+            return True  # setting an inactive charger cannot produce a current
+        measured = self._measured(sub)
+        if any(v is None for v in measured.values()):
+            return False
+        if pending.action in ("reduce", "stop"):
+            target = 0.0 if pending.action == "stop" else float(pending.target)
+            return all(abs(v) <= target + PHYSICAL_TOLERANCE for v in measured.values())
+        if pending.action in ("restore", "start"):
+            # A manual setpoint change while stopped, or a vehicle that has
+            # disconnected during a rise, cannot be expected to consume.
+            control = self.hass.states.get(sub.data[CONF_CONTROL])
+            if (pending.action == "restore" and control is not None
+                    and control.state != sub.data[CONF_START]
+                    and all(abs(v) <= PHYSICAL_TOLERANCE for v in measured.values())):
+                return True
+            expected = self._upward_expected(sub, pending)
+            if expected and all(abs(measured[p] - target) <= PHYSICAL_TOLERANCE
+                                for p, target in expected.items()):
+                return True
+            # A physical vehicle need not draw its full authorization. Only
+            # reconcile a lower observed draw after a bounded stable period.
+            if (now is not None and pending.steady_since is not None
+                    and now - pending.steady_since >= max(5., self._recovery_delay())
+                    and any(v > EPS for v in measured.values())
+                    and all(measured[p] <= target + PHYSICAL_TOLERANCE for p, target in expected.items())):
+                return True
+            return False
+        return True
 
     def _command_details(self, pending):
         before = pending.source_setpoint
@@ -403,7 +447,7 @@ class LoadController:
             return False
         self._invalid_simulator_mappings.discard(sub.subentry_id)
         source = _number(self.hass, sub.data[CONF_SETPOINT])
-        before = self._measured(sub) if action in ("reduce", "stop") else None
+        before = self._measured(sub) if action in ("reduce", "stop", "restore", "start") else None
         self._command_sequence += 1
         pending = Pending(action=action, target=target, sent_at=now, attempts=1,
                           sending=True, source_setpoint=source,
@@ -424,22 +468,23 @@ class LoadController:
         return True
 
     def _physical_progress(self, sub, pending: Pending, now: float) -> None:
-        """A large reduction needs time; retain it while real current falls.
+        """A large current adjustment needs time; retain it while progressing.
 
         A change of at least 0.5 A beats the 0.4 A peak-to-peak random noise on
         each phase in the test simulator. This refreshes the inactivity timer,
         not the absolute deadline; measured current must reach the requested
         ceiling before the action is acknowledged.
         """
-        if pending.action not in ("reduce", "stop") or not pending.best_measured:
+        if pending.action not in ("reduce", "stop", "restore", "start") or not pending.best_measured:
             return
         advanced = False
         for phase, previous in pending.best_measured.items():
-            if previous is None or previous <= EPS:
+            if previous is None:
                 continue
             entity = sub.data.get(f"{CONF_CURRENT_PREFIX}{phase}")
             current = self._read_current(entity)
-            if current is not None and previous - current >= 0.5:
+            direction = -1 if pending.action in ("reduce", "stop") else 1
+            if current is not None and direction * (current - previous) >= 0.5:
                 pending.best_measured[phase] = current
                 advanced = True
         if advanced:
@@ -463,7 +508,14 @@ class LoadController:
                 if not self._acknowledged(sub, pending):
                     self._record("entity_confirmed", charger=sub.title,
                                  **self._command_details(pending), measured=self._measured(sub))
-            if self._acknowledged(sub, pending):
+            if pending.entity_confirmed and pending.action in ("restore", "start"):
+                measured = self._measured(sub)
+                if (pending.steady_readings is None
+                        or any(measured[p] is None or pending.steady_readings[p] is None
+                               or abs(measured[p] - pending.steady_readings[p]) > PHYSICAL_TOLERANCE for p in PHASES)):
+                    pending.steady_readings = measured
+                    pending.steady_since = now
+            if self._acknowledged(sub, pending, now):
                 self._record("acknowledged", charger=sub.title,
                              **self._command_details(pending), measured=self._measured(sub))
                 self.pending.pop(sid, None)
@@ -492,7 +544,8 @@ class LoadController:
             self._physical_progress(sub, pending, now)
             if (not pending.service_error and now - pending.sent_at < PHYSICAL_MAX_WAIT_SECONDS
                     and now - (pending.last_progress_at if pending.last_progress_at is not None
-                               else pending.sent_at) < delay):
+                               else pending.sent_at) < (max(delay, self._recovery_delay()+1, 6.)
+                                   if pending.entity_confirmed and pending.action in ("restore", "start") else delay)):
                 continue
             self.pending.pop(sid, None)
             self._record("ack_timeout", charger=sub.title, **self._command_details(pending),
@@ -588,10 +641,9 @@ class LoadController:
     def _forecast(self, charger, sub):
         """Projected physical draw, excluding idle authorizations.
 
-        The simulator's nominal ceiling is known independently of its ±0.2 A
-        meter jitter. Summing max(measurement, ceiling) for every station
-        introduced a positive bias; use nominal values inside that noise
-        band, but retain real draw outside the band during a downward ramp.
+        Never discount a real reading above the expected ceiling. Anticipate
+        an unfinished simulator ramp; only committed reductions may lower
+        the projection below the current measurement.
         """
         measured = dict(charger.currents)
         if not charger.active:
@@ -609,7 +661,7 @@ class LoadController:
         if isinstance(expected, (float, int)) and isfinite(expected) and expected >= 0:
             ceiling = min(ceiling, expected)
         return {p: (None if measured[p] is None else
-                    (measured[p] if measured[p] > ceiling + SIMULATOR_NOISE_A else ceiling)
+                    max(measured[p], ceiling)
                     if p in phases else measured[p])
                 for p in PHASES}
 
@@ -634,7 +686,7 @@ class LoadController:
                 target = float(pending.target) if pending.action == "reduce" else 0.0
                 forecast = {p: min(v, target) if v is not None else None
                             for p, v in forecast.items()}
-            elif pending and pending.action in ("restore", "start"):
+            elif pending and pending.action in ("restore", "start") and (c.active or pending.action == "start"):
                 # Reserve an already commanded increase even before the
                 # entity or the real vehicle has responded. Never double-add
                 # current already measured or counted in the forecast.
@@ -653,13 +705,33 @@ class LoadController:
             projected_chargers.append(replace(c, currents=forecast))
         return {p: max(0.0, v) for p,v in projected_totals.items()}, projected_chargers
 
-    def _strategy_context(self, totals, projected_totals, limits, planning_limits,
-                          chargers, projected, subs, blocked=(), candidates=()):
+    def _strategy_context(self, projected_totals, limits, projected, subs,
+                          blocked=(), candidates=()):
         return regulation_context(
-            totals=totals, projected_totals=projected_totals, limits=limits,
-            planning_limits=planning_limits, chargers=chargers, projected=projected,
-            unavailable_ids=blocked, names={sid: sub.title for sid, sub in subs.items()},
-            candidates=candidates)
+            projected_totals=projected_totals, limits=limits,
+            projected=projected, unavailable_ids=blocked,
+            names={sid: sub.title for sid, sub in subs.items()}, candidates=candidates,
+            topology={c.identifier: self._recovery_phases(c, subs[c.identifier],
+                      self.runtime.snapshots.get(c.identifier) if not c.active else None) for c in projected})
+
+    def _recovery_signature(self, totals, limits, chargers):
+        """Reference kept at the last unsuccessful attempt, not every event."""
+        structure = (tuple(limits[p] for p in PHASES), tuple(
+            (c.identifier, c.active, c.setpoint, c.original, c.minimum, c.maximum, c.phases(),
+             bool(self.runtime.snapshots.get(c.identifier, {}).get("stopped_by_module")))
+            for c in chargers))
+        currents = tuple(totals[p] for p in PHASES) + tuple(
+            c.currents[p] for c in chargers for p in PHASES)
+        return structure, currents
+
+    def _recovery_changed(self, signature):
+        if self._failed_recovery is None:
+            return True
+        old_structure, old_currents = self._failed_recovery
+        structure, currents = signature
+        return structure != old_structure or any(
+            old != new if old is None or new is None else abs(old-new) >= 1.0
+            for old, new in zip(old_currents, currents))
 
     async def _strategy_proposal(self, context):
         if self.reduction_policy is None:
@@ -695,7 +767,7 @@ class LoadController:
                          entity=self._options().get(CONF_LIMIT_ENTITY))
         over = excesses(totals, limits)
         missing = any(v is None for v in over.values())
-        hot = {p for p in PHASES if over[p] is not None and over[p] > EPS} if not missing else set()
+        hot = {p for p in PHASES if over[p] is not None and over[p] > 0} if not missing else set()
         if hot:
             excess = {p: round(float(over[p]), 3) for p in PHASES}
             if self._previous_overload is None:
@@ -718,24 +790,16 @@ class LoadController:
         # A fresh evaluation is requested for changes during the await.
         projected_totals, projected = self._project(totals, chargers, subs)
         projected_over = excesses(projected_totals, limits)
-        projected_hot = {p for p in PHASES if projected_over[p] > EPS}
-        simulation = bool(self.entry.data.get("simulator_entry_id"))
-        # At exactly the hard limit, meter noise can repeatedly cross it while
-        # every active station is already at its minimum. Shed enough to return
-        # to a safe nominal target; then reallocate to the waiting EVs.
-        # An isolated fluctuation around a *lower* nominal target is not a
-        # reason to reset recovery of otherwise independent, free phases.
-        at_limit = {p for p in hot if simulation and
-                    projected_totals[p] >= limits[p] - 1e-6 and over[p] > SIMULATOR_NOISE_A}
-        control_hot = hot if not simulation else (hot & projected_hot) | at_limit
-        urgent = control_hot | projected_hot
-        # The stability clock is per phase, not a blocking sleep. Any new
-        # overload resets that phase immediately and is treated in this cycle.
-        phase_busy = set(hot | urgent)
-        for c in projected:
-            if c.identifier in self.pending:
-                phase_busy.update(self._recovery_phases(c, subs[c.identifier],
-                    self.runtime.snapshots.get(c.identifier)) or PHASES)
+        projected_hot = {p for p in PHASES if projected_over[p] > 0}
+        urgent = bool(projected_hot)
+        # A non-blocking global recovery barrier: no new upward command while
+        # any preceding command or known physical ramp is still outstanding.
+        actual_by_id = {c.identifier: c for c in chargers}
+        unsettled = bool(self.pending) or any(
+            c.currents[p] is None or actual_by_id[c.identifier].currents[p] is None
+            or abs(c.currents[p] - actual_by_id[c.identifier].currents[p]) > PHYSICAL_TOLERANCE
+            for c in projected if c.active for p in PHASES)
+        phase_busy = set(PHASES) if unsettled else set(hot | projected_hot)
         stable = set()
         for p in PHASES:
             if p in phase_busy:
@@ -747,23 +811,24 @@ class LoadController:
                     self._phase_normal_since[p] = now
                 if now - self._phase_normal_since[p] >= self._recovery_delay() and now >= self._next_recovery_at:
                     stable.add(p)
-        if urgent:
+        if urgent or unsettled:
             self._normal_since = None
         elif self._normal_since is None:
             self._normal_since = now
         margin, candidates = self._recovery_candidates(projected, subs, limits, projected_totals, stable, now)
         tighten = {sid for sid, pending in self.pending.items()
-                   if pending.action == "reduce" and pending.entity_confirmed
+                   if pending.action in ("reduce", "restore", "start") and pending.entity_confirmed
                    and not pending.sending and not pending.service_error}
         blocked = (frozenset(self.pending) - tighten) | frozenset(
             sid for sid, until in self.failed_stop_until.items() if now < until)
-        if not urgent and not candidates:
+        signature = self._recovery_signature(projected_totals, limits, projected)
+        try_recovery = (not unsettled and bool(self.runtime.snapshots) and
+                        any(limits[p] - projected_totals[p] >= 1 for p in stable))
+        if not urgent and (not try_recovery or not self._recovery_changed(signature)):
             return
-        reserve = SIMULATION_RESERVE_A if simulation else 0.0
-        planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot | at_limit else limits[p]
-                           for p in PHASES}
-        context = self._strategy_context(totals, projected_totals, limits, planning_limits,
-            chargers, projected, subs, blocked, candidates)
+        if urgent:
+            self._failed_recovery = None
+        context = self._strategy_context(projected_totals, limits, projected, subs, blocked, candidates)
         proposal = await self._strategy_proposal(context)
         if self._stopping:
             return
@@ -778,10 +843,10 @@ class LoadController:
                 return
             projected_totals, projected = self._project(totals, chargers, subs)
             projected_over = excesses(projected_totals, limits)
-            projected_hot = {p for p in PHASES if projected_over[p] > EPS}
-            planning_limits = {p: max(0, limits[p] - reserve) if p in projected_hot else limits[p] for p in PHASES}
-            context = self._strategy_context(totals, projected_totals, limits, planning_limits,
-                chargers, projected, subs, blocked)
+            projected_hot = {p for p in PHASES if projected_over[p] > 0}
+            if not projected_hot:
+                return
+            context = self._strategy_context(projected_totals, limits, projected, subs, blocked)
             proposal, candidates = None, []
         try:
             plan, increases, rejected = plan_adjustments(context, projected, candidates, margin,
@@ -798,8 +863,8 @@ class LoadController:
                 actions.append((sid, "reduce", target))
             for sid in plan.stops:
                 actions.append((sid, "stop", subs[sid].data[CONF_STOP]))
-            # Report residual against the ACTUAL limit, not the buffer.
-            remaining = {p: round(max(0, plan.remaining[p] - (limits[p] - planning_limits[p])), 3)
+            # Residual is measured against the configured hard limit.
+            remaining = {p: round(max(0, plan.remaining[p]), 6)
                          for p in PHASES}
             if actions:
                 if not hot and projected_hot:
@@ -843,8 +908,9 @@ class LoadController:
                 self._residual = None
         else:
             self._residual = None
+            self._failed_recovery = None if increases else signature
 
-        # No increase can overlap a phase affected by this plan; candidates
+        # No automatic increase can overlap a phase affected by this plan; candidates
         # were chosen using pre-command headroom. New overload preempts them.
         if self._dirty or self._stopping:
             return
@@ -919,14 +985,14 @@ class LoadController:
             increment = max(RECOVERY_MAX_STEP_A, floor(fast + 1e-6))
             ceiling = min(floor(c.original), floor(c.maximum), floor(c.setpoint) + increment)
             headroom = min(margin[p] - RECOVERY_HEADROOM_A for p in used)
-            if headroom < -EPS:
+            if headroom < 1:
                 continue
             physical_limit = min(c.setpoint, demand) + max(0.0, headroom)
             target = ceiling if physical_limit + 1e-6 >= demand else min(ceiling, floor(physical_limit + 1e-6))
             if target - c.setpoint <= EPS:
                 continue
             gain = max(0.0, min(target, demand) - min(c.setpoint, demand))
-            if not all(margin[p] + 1e-6 >= gain + RECOVERY_HEADROOM_A for p in used):
+            if not all(margin[p] >= max(1, gain) + RECOVERY_HEADROOM_A for p in used):
                 continue
             candidates.append(RecoveryCandidate(sid, tuple(used), c.setpoint, int(target),
                                                 demand, int(c.minimum)))

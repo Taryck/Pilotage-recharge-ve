@@ -182,7 +182,7 @@ async def configure_limit_source(hass, connection, msg):
     if "fixed_value_a" in msg:
         from .limits import valid_limit
         value = valid_limit(msg["fixed_value_a"])
-        if entity or value is None:
+        if entity or value is None or value < 1 or value != msg["fixed_value_a"]:
             connection.send_error(msg["id"], "invalid_limit", "Invalid fixed limit")
             return
         options.update({CONF_THRESHOLD_PREFIX+p: value for p in PHASES})

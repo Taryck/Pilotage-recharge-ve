@@ -1,23 +1,16 @@
-# Stratégies de pilotage — contrat v2 (0.5.9)
+# Stratégies de pilotage — contrat v1 (0.5.10)
 
-## Configuration et sauvegarde
+Ce document est à la fois la référence du contrat et le guide de création d'une
+stratégie. Étudier aussi [ARCHITECTURE.md](ARCHITECTURE.md) pour la cinématique.
 
-Dans **Pilotage VE → Paramétrage → Stratégies de pilotage**, télécharger, créer,
-importer ou modifier un fichier Jinja à l'aide du sélecteur de template natif
-Home Assistant. Le sélecteur sert à éditer du texte ; le rendu du Jinja de
-régulation se fait dans un environnement isolé distinct du moteur HA.
+## 1. Créer et installer une stratégie
 
-Les deux exemples intégrés sont sélectionnables, téléchargeables et non
-supprimables/non modifiables. Pour les personnaliser, importer une copie sous un
-autre nom. Un nombre non limité fonctionnellement de stratégies personnelles
-peut coexister ; une seule est active. Un import ne sélectionne rien. Les
-sources, titres, descriptions, choix actif et délai sont conservés dans les
-options de la config entry Home Assistant (configuration HA incluse dans les
-sauvegardes qui couvrent la configuration). Les exemples sont livrés avec le
-composant. Aucun fichier global supplémentaire à gérer. L'ancien contrat v1
-et le fichier global de la 0.5.8 ne sont plus lus.
+Dans **Pilotage VE → Paramétrage → Stratégies de pilotage**, créer, importer,
+modifier et télécharger les fichiers Jinja avec le sélecteur de template natif
+Home Assistant. Le sélecteur édite le texte ; l'exécution est isolée du
+moteur de templates HA et ne donne aucun accès aux entités ni aux services.
 
-Chaque fichier commence obligatoirement par un commentaire de documentation :
+Chaque fichier UTF-8 (16 Kio maximum) commence par un commentaire obligatoire :
 
 ```jinja
 {# title: Politique personnelle
@@ -27,212 +20,246 @@ les hypothèses, les limites et le comportement en remontée.
 {{ {} | tojson }}
 ```
 
-Le nom du fichier est l'identifiant de la stratégie, le titre est affiché dans
-la liste et la description complète dans le panneau. Le titre n'a pas d'effet
-sur le calcul. Tous les fichiers sont UTF-8 ; limite 16 Kio par source.
+Ce modèle est exécutable : il laisse le calculateur de repli tout décider.
+Le nom du fichier est l'identifiant ; le titre et la description complète
+servent de documentation. Le catalogue accepte plusieurs stratégies, mais
+une seule est sélectionnée. L'import n'active rien. Les deux exemples livrés
+sont protégés, sélectionnables et téléchargeables ; importer une copie sous
+un autre nom pour les personnaliser. Les stratégies, le choix actif et le délai
+sont enregistrés dans les options de l'intégration incluses dans les
+sauvegardes de configuration HA. Aucun fichier global supplémentaire.
 
-## Exemples intégrés
+## 2. Quand la stratégie est appelée
 
-- [Optimisation maximale](custom_components/ev_load_manager/examples/optimisation_maximale.jinja) :
-  en baisse, rapprocher les intensités autorisées ; réduire le plus grand
-  courant prévisionnel par pas de 1 A, en privilégiant la couverture des phases
-  en surcharge, puis le monophasé à égalité. En remontée, redémarrages puis
-  faibles consignes. Objectif : équilibrage et taux d'utilisation élevé, pas
-  une garantie d'optimalité globale.
-- [Gros consommateurs](custom_components/ev_load_manager/examples/gros_consommateurs.jinja) :
-  classer par **somme des trois courants prévisionnels**, non par maximum d'une
-  phase ; réduire de 1 A la borne au plus grand total parmi celles capables de
-  soulager une phase surchargée. Recalculer les trois intensités et reclassement
-  à chaque pas. Une triphasée à 16 A représente 48 A cumulés ; elle est réduite
-  avant une monophasée à 32 A si elles peuvent toutes deux soulager la surcharge.
-  En remontée, prioriser redémarrages et gros consommateurs.
+Le contrôleur collecte les courants mesurés et anticipe l'effet restant des
+commandes déjà envoyées. Le Jinja ne voit que les courants effectifs, nommés
+`currents_a`. Ils sont mesurés ou projetés selon l'état, jamais deux séries.
+Le contrôleur calcule et vérifie indépendamment les effets.
 
-Les deux calculent la baisse et la hausse dans le même rendu et retournent un
-seul objet JSON. Elles utilisent une limite coopérative de calcul de 150 ms
-(`budget_ok()`) pour rendre un plan partiel avant le timeout de 250 ms ; le
-moteur Python complète.
+- Dès qu'une phase dépasse sa limite **prévisionnelle** : calcul immédiat,
+  même si une autre commande est en attente. Aucun délai ni marge de dépassement.
+- Si une réduction déjà engagée suffit, attendre ses effets physiques ; inutile
+  de réduire une seconde fois. Aucune augmentation pendant l'attente de
+  confirmation ou une rampe connue. Un nouveau dépassement interrompt l'attente.
+- Une fois les effets atteints, une phase stable avec au moins 1 A disponible
+  et une borne bridée permet une tentative de remontée (délai réglable,
+  15 secondes par défaut). Une hausse indépendante peut accompagner une baisse
+  si aucune commande précédente n'est en attente.
+- Si aucune hausse n'a été possible, ne rappeler la stratégie que si au moins
+  un courant de phase ou de borne a varié d'au moins 1 A depuis cette tentative
+  (les petits écarts se cumulent) ou si une limite, un nominal, une consigne,
+  un état ou un raccordement a changé. Un dépassement n'est jamais filtré
+  par cette règle.
+- La confirmation d'une commande distingue l'acceptation HA et le courant
+  effectivement atteint. La tolérance de mesure à la borne ne constitue
+  **jamais** une tolérance de dépassement de l'installation. Une voiture
+  qui demande moins que la consigne peut se stabiliser sous celle-ci.
+- Objectif : limite − 1 A ≤ courant réel ≤ limite quand réalisable. La limite
+  fournie est déjà la limite applicable : aucun coefficient 1,1 ajouté, aucune
+  réserve fixe de 0,7 A. Une charge externe imprévisible ou une borne non
+  pilotable peut provoquer un dépassement physique ; le gestionnaire ne
+  remplace pas une protection électrique.
 
-## Cinématique
+## 3. Contrat d'entrée
 
-```mermaid
-flowchart TD
-    changement_mesure["Changement de courant L1, L2, L3 ou de limite"] --> detection_depassement{"Dépassement mesuré ou prévu ?"}
-    detection_depassement -- Oui --> collecte_donnees["Collecte des bornes, mesures et prévisions"]
-    detection_depassement -- Non --> marge_disponible{"Marge disponible sous la limite et borne bridée ?"}
-    marge_disponible -- Non --> fin_evenement["Fin du traitement"]
-    marge_disponible -- Oui --> stabilisation{"Délai de stabilité écoulé sur les phases utiles ?"}
-    stabilisation -- Non --> attente_interruptible["Attente non bloquante"]
-    attente_interruptible --> detection_depassement
-    stabilisation -- Oui --> collecte_donnees
-    collecte_donnees --> strategie_selectionnee{"Stratégie sélectionnée ?"}
-    strategie_selectionnee -- Oui --> execution_jinja["Exécuter le Jinja sur les trois phases"]
-    execution_jinja --> validation_propositions["Filtrer et arrondir les propositions"]
-    strategie_selectionnee -- Non --> repli["Calculateur de repli"]
-    validation_propositions --> repli
-    repli --> plan_final["Plan final unique"]
-    plan_final --> envoi_commandes["Envoyer les commandes"]
-    envoi_commandes --> confirmations["Contrôler confirmations et effets physiques"]
-    confirmations --> depassement_persistant{"Dépassement persistant ?"}
-    depassement_persistant -- Oui --> collecte_donnees
-    depassement_persistant -- Non --> fin_correction["Fin de la correction"]
-```
+Un objet JSON immuable. `api_version` vaut **1** ; pas de mode global,
+ni de métadonnée d'installation. Les phases peuvent simultanément demander
+une baisse et disposer d'une marge indépendante.
 
-La temporisation de stabilisation (15 s par défaut, réglable de 0 à 300 s)
-n'est jamais un sleep bloquant. Tout événement de surcharge interrompt l'attente
-et déclenche le calcul urgent. La temporisation est suivie par phase ; une
-phase en surcharge n'empêche pas une hausse indépendante sur une autre phase
-stable. Les commandes de montée gardent leur cadence de 10 s et leur réserve
-de 0,7 A ; on ne dépense pas le courant d'une réduction non confirmée.
-Les mesures et commandes évoluant entre collecte et rendu, une proposition
-obsolète est abandonnée ; en urgence le moteur recalcule sans Jinja sur des
-mesures fraîches pour ne pas affamer le délestage.
-
-## Contrat d'entrée
-
-Un seul instantané JSON ; **pas de mode global** et aucune métadonnée
-d'installation. Une phase peut demander une réduction, une autre disposer de
-courant. Les données d'entrée sont immuables.
-
-| Clé | Signification |
-|---|---|
-| `api_version` | 2 |
-| `phases` | Dictionnaire à trois clés obligatoires : `l1`, `l2`, `l3` |
-| `chargers` | Liste de toutes les bornes, actives ou non |
-
-Pour chaque phase :
-
-| Champ | Unité / type | Signification |
-|---|---|---|
-| measured_a | A, réel | Courant total réellement mesuré |
-| projected_a | A, réel | Courant total prévu, incluant la réaction attendue aux commandes déjà engagées |
-| limit_a | A, réel | Limite dure |
-| target_a | A, réel | Cible de réduction, avec réserve si applicable |
-| reduce_a | A, réel | Excès prévu à supprimer |
-| available_a | A, réel | Marge d'augmentation théorique après réserve, sans déduire une baisse proposée mais pas confirmée |
-
-Pour chaque borne :
+### Pour chaque phase de l'installation
 
 | Champ | Type | Signification |
 |---|---|---|
-| id | texte | Identifiant stable utilisé dans la sortie |
-| name | texte | Libellé |
-| currents_a | objet | Exactement trois valeurs : l1, l2, l3 ; ampères mesurés (décimaux), null si inconnus |
-| projected_a | objet | Exactement trois valeurs : l1, l2, l3 ; consommation prévisionnelle de la borne |
-| phases | liste | Phases effectivement utilisées ou prévues pour un redémarrage |
-| setpoint_a | entier ou null | Consigne courante en A (les anciennes fractions sont représentées au cran inférieur) |
-| memorized_a | entier ou null | Nominal mémorisé par l'automate, **lecture seule** |
-| min_a, max_a | entiers | Min/max matériels en A |
-| active | booléen | En charge |
-| editable | booléen | Borne pilotable pendant le cycle |
-| can_restore | booléen | Une remontée est autorisée durant ce cycle |
-| restart | booléen | Borne arrêtée par l'automate et éligible à un redémarrage |
+| `currents_a` | Float (A) | Courant effectif total, mesuré ou projeté en tenant compte des effets encore attendus des commandes. |
+| `limit_a` | Integer (A) | Limite stricte, fixe ou lue depuis l'entité configurée. Une valeur d'entité décimale est arrondie à l'inférieur. |
+| `reduce_a` | Integer (A) | `ceil(max(0, currents_a - limit_a))`. Nombre d'ampères entiers à réduire ; 60,1 A pour 60 A donne 1. |
+| `available_a` | Integer (A) | `floor(max(0, limit_a - currents_a))`. Capacité en pas entiers ; 59,9 A pour 60 A donne 0, 58,9 A donne 1. |
 
-Les données de commande en attente, le plafond interne de remontée et la
-demande estimée du VE ne font plus partie de l'API. Le contrôleur les emploie
-en interne pour construire la prévision et sécuriser les décisions. Il ne faut
-pas confondre consigne et consommation : une voiture de 16 A consomme 16 A
-même si sa borne autorise 32 A.
+L'ancien `target_a` n'existe plus : la limite est l'unique cible. La réduction
+arrondie indique l'effort en pas entiers, mais pour simuler précisément
+l'effet physique d'un pas de consigne, utiliser les intensités décimales.
+Ne pas confondre 1 A de changement de consigne et 1 A réellement libéré.
 
-### Exemple complet : surcharge L1 et capacité libre L2/L3
+### Pour chaque borne
+
+| Champ | Type | Signification |
+|---|---|---|
+| `id`, `name` | Texte | Identifiant stable de sortie, libellé. |
+| `currents_a` | Objet | Exactement trois clés `l1`, `l2`, `l3` de type float (A) ou null (inconnu). Intensités effectives, non modifiables. |
+| `phases` | Liste | Phases utilisées ou prévues au redémarrage. Non redondant : une borne arrêtée a 0 A sur les trois phases, mais peut être mono L2 ou triphasée. Vide si inconnu. |
+| `setpoint_a` | Integer ou null | Autorisation actuelle (A), pas de 1 A. |
+| `memorized_a` | Integer ou null | Autorisation nominale sauvegardée avant bridage, en lecture seule. |
+| `min_a`, `max_a` | Integer | Limites matérielles de consigne (A). |
+| `active` | Booléen | Borne en état de charge. |
+| `editable` | Booléen | Une modification est autorisée dans ce cycle, après contrôle des mesures et des commandes en cours. |
+| `can_restore` | Booléen | Le moteur a autorisé une candidature à la hausse (stabilité, confirmation, nominal, phase et capacité). Ce n'est pas une commande ni une garantie que toute hausse proposée sera appliquée. |
+| `restart` | Booléen | Borne arrêtée par l'automate et candidate au redémarrage **dans ce cycle**. Proposer le minimum matériel ; le moteur prépare la consigne puis redémarre la borne. Toujours false pour une borne simplement inactive ou terminée. |
+
+Le contrôleur ne transmet pas les commandes en attente, la demande du VE ou le
+plafond interne de remontée. Les valeurs sont immuables pendant le rendu ;
+le nominal est en lecture seule.
+
+### Exemple complet
 
 ```json
 {
-  "api_version": 2,
+  "api_version": 1,
   "phases": {
-    "l1": {"measured_a": 65.2, "projected_a": 65, "limit_a": 60, "target_a": 59.3, "reduce_a": 5.7, "available_a": 0},
-    "l2": {"measured_a": 20.1, "projected_a": 20, "limit_a": 60, "target_a": 60, "reduce_a": 0, "available_a": 39.3},
-    "l3": {"measured_a": 12, "projected_a": 12, "limit_a": 60, "target_a": 60, "reduce_a": 0, "available_a": 47.3}
+    "l1": {"currents_a": 65.2, "limit_a": 60, "reduce_a": 6, "available_a": 0},
+    "l2": {"currents_a": 20.1, "limit_a": 60, "reduce_a": 0, "available_a": 39},
+    "l3": {"currents_a": 59.7, "limit_a": 60, "reduce_a": 0, "available_a": 0}
   },
   "chargers": [
-    {"id":"a","name":"Borne L1","currents_a":{"l1":20.1,"l2":0,"l3":0},"projected_a":{"l1":20,"l2":0,"l3":0},"phases":["l1"],"setpoint_a":20,"memorized_a":null,"min_a":6,"max_a":32,"active":true,"editable":true,"can_restore":false,"restart":false},
-    {"id":"b","name":"Borne L2","currents_a":{"l1":0,"l2":8.1,"l3":0},"projected_a":{"l1":0,"l2":8,"l3":0},"phases":["l2"],"setpoint_a":8,"memorized_a":24,"min_a":6,"max_a":32,"active":true,"editable":true,"can_restore":true,"restart":false}
+    {"id":"a","name":"Borne L1","currents_a":{"l1":20.1,"l2":0.0,"l3":0.0},"phases":["l1"],"setpoint_a":20,"memorized_a":null,"min_a":6,"max_a":32,"active":true,"editable":true,"can_restore":false,"restart":false},
+    {"id":"b","name":"Borne L2","currents_a":{"l1":0.0,"l2":8.1,"l3":0.0},"phases":["l2"],"setpoint_a":8,"memorized_a":24,"min_a":6,"max_a":32,"active":true,"editable":true,"can_restore":true,"restart":false},
+    {"id":"c","name":"Borne arrêtée L3","currents_a":{"l1":0.0,"l2":0.0,"l3":0.0},"phases":["l3"],"setpoint_a":6,"memorized_a":32,"min_a":6,"max_a":32,"active":false,"editable":false,"can_restore":false,"restart":false}
   ]
 }
 ```
 
-Sortie possible : `{"a": 14, "b": 24}`. Le repli conserve 14 A sur la borne a
-si cela résout l'excès et limite la remontée de b à la valeur sûre pour ce cycle.
-Ces deux commandes sont distinctes et portent sur des phases indépendantes.
+Une sortie possible : `{"a": 14, "b": 24}`. La baisse de a libère
+6,1 A en L1 ; b ne peut augmenter que selon le plafond validé par le moteur.
+L3 ne permet pas de redémarrer c.
 
-### Comment mettre à jour projected_a pendant un calcul ?
+## 4. Écrire du Jinja : exemples pratiques
 
-Les entrées restent en lecture seule. Créer une copie virtuelle avec
-`namespace`, sans modifier le contexte. Pour une baisse à `target` :
+### Retourner une baisse simple
 
 ```jinja
-{% set virtual = namespace(draws=[], gain=[]) %}
+{# title: Réduction de la première borne
+description: Réduire une borne pilotable qui peut soulager une phase
+en surcharge. Le repli complète toutes les autres décisions.
+#}
+{% set ns = namespace(targets=[]) %}
+{% for c in chargers if c.editable and c.active %}
+  {% set candidate = c.setpoint_a - 1 %}
+  {% if candidate >= c.min_a %}
+    {% for p in c.phases %}
+      {% if phases[p].reduce_a > 0 and c.currents_a[p] is not none and c.currents_a[p] > candidate %}
+        {% set ns.targets = [[c.id, candidate]] %}
+        {% break %}
+      {% endif %}
+    {% endfor %}
+  {% endif %}
+  {% if ns.targets %}{% break %}{% endif %}
+{% endfor %}
+{{ dict(ns.targets) | tojson }}
+```
+
+### Simuler une modification dans une copie de travail
+
+Pour baisser un chargeur, appliquer le plafond à chaque phase. Le gain est
+la différence des courants décimaux, pas nécessairement la différence de
+consignes. Une voiture à 16 A sous une consigne de 32 A ne baisse pas
+si l'on donne une nouvelle consigne de 24 A.
+
+```jinja
+{% set virtual = namespace(draws=[], totals=[]) %}
 {% for p in phases %}
-  {% set before = charger.projected_a[p] %}
+  {% set before = charger.currents_a[p] %}
   {% if before is not none %}
     {% set after = [before, target] | min %}
     {% set virtual.draws = virtual.draws + [[p, after]] %}
-    {% set virtual.gain = virtual.gain + [[p, before - after]] %}
+    {% set virtual.totals = virtual.totals + [[p, phases[p].currents_a - before + after]] %}
   {% endif %}
 {% endfor %}
 {% set new_draws = dict(virtual.draws) %}
-{% set gains = dict(virtual.gain) %}
+{% set new_totals = dict(virtual.totals) %}
 ```
 
-Soustraire les gains de l'excès virtuel pour chaque phase, remplacer les
-prévisions de la borne dans la copie, puis reclasser. Pour une hausse,
-le delta de consigne est majorant conservateur de courant supplémentaire sur
-chaque phase utilisée ; ne jamais dépenser une baisse virtuelle comme marge
-de remontée du même cycle. Au cycle suivant le contrôleur fournit à nouveau
-les valeurs réelles/prévues ; aucune persistance de l'état Jinja.
+Dans cet extrait, `charger` et `target` sont des variables locales à définir
+dans sa stratégie ; ce n'est pas un fichier complet à importer. Réutiliser
+`new_draws` et `new_totals` dans les tours suivants. Ne jamais modifier les
+entrées. Recalculer l'excès avec les valeurs décimales, ou utiliser
+`ceil(max(0, total - limite))` pour l'exprimer en pas entiers.
+Le contexte est reconstruit au prochain appel ; aucune persistance Jinja.
 
-## Sortie et contrôles
+### Demander une remontée
 
-Objet JSON `{id: consigne}` exclusivement ; `{}` laisse le moteur gérer.
-Aucune action de service, aucun arrêt direct, aucune écriture du nominal.
-Les valeurs égales à la consigne sont des no-op.
+```jinja
+{# title: Reprise progressive
+description: Demander un ampère de plus sur une borne éligible.
+Le repli vérifie le nominal, la marge et la cadence.
+#}
+{% set ns = namespace(targets=[]) %}
+{% for c in chargers if c.can_restore %}
+  {% set target = c.min_a if c.restart else [c.setpoint_a + 1, c.memorized_a, c.max_a] | min %}
+  {% set gain = c.min_a if c.restart else target - c.setpoint_a %}
+  {% set ok = namespace(value=true) %}
+  {% for p in c.phases %}
+    {% if phases[p].available_a < gain %}{% set ok.value = false %}{% endif %}
+  {% endfor %}
+  {% if ok.value %}
+    {% set ns.targets = [[c.id, target]] %}
+    {% break %}
+  {% endif %}
+{% endfor %}
+{{ dict(ns.targets) | tojson }}
+```
 
-1. JSON objet valide, clés uniques, aucun texte parasite, résultat ≤64 Kio.
-2. Chaque clé désigne une borne connue et pilotable. Une clé inconnue ou
-   appartenant à un autre parking est refusée.
-3. Nombre fini ; arrondir au cran inférieur (`12.9 → 12`), rejeter chaînes,
-   booléens, NaN et infinis. Min/max contrôlés **après** arrondi.
-4. Une baisse doit soulager au moins une phase en surcharge : passer de 32 à
-   24 A ne libère rien si le VE consomme déjà 16 A.
-5. Une hausse ne dépasse jamais le nominal mémorisé ni le maximum matériel.
-   Le repli plafonne la demande de hausse à la capacité réelle de ce cycle.
-6. Exemple : une tri à +3 A implique jusqu'à +3 A sur **chacune** des trois
-   phases. Si L3 n'a que 2 A de libre, la hausse de 3 A est interdite.
-7. Le budget est partagé : deux mono L2 demandant +4 A chacune pour une marge
-   de 6 A ne peuvent pas toutes deux être satisfaites. Le repli traite les
-   propositions dans l'ordre et applique la cadence (au plus une hausse par phase).
-8. Une hausse ne réutilise jamais une baisse non confirmée ni une phase
-   en surcharge ou concernée par le délestage du plan courant. Ne pas
-   concurrencer une commande en attente sur une même borne.
-9. Rejeter individuellement les propositions incohérentes et journaliser ;
-   erreur globale, timeout ou absence de Jinja : plan de repli seul. Seul le
-   calculateur retourne le plan final. Il applique les baisses valides,
-   complète l'excès restant, arrête au besoin une borne au minimum ou active
-   non mesurable, puis traite les hausses indépendantes avec les limites de
-   rythme, disponibilité et marge. L'utilisateur ne reçoit jamais deux
-   commandes successives pour une même décision.
-10. L'automate contrôle la confirmation et les mesures après envoi. Un
-    dépassement exclusivement dû à des consommateurs hors bornes est
-    insoluble par le gestionnaire et doit être journalisé.
+Ne jamais utiliser une baisse simplement proposée comme une marge pour
+augmenter dans le même cycle ; attendre la confirmation. Une hausse
+triphasée de 1 A nécessite 1 A disponible sur **chacune** des phases.
+Le repli plafonne l'augmentation selon la capacité, le nominal et la cadence.
 
-## Sécurité à l'import et à l'exécution
+## 5. Sortie et contrôles du calculateur de repli
 
-Les sources importées/éditées sont analysées et compilées immédiatement. Les
-références HA (`states`, `state_attr`, `hass`, services), imports/include,
+Sortie exclusivement un objet JSON `{id: consigne}` ; `{}` laisse le moteur
+tout décider. Le plan final est unique : les propositions sont validées, les
+baisses utiles intégrées, les excès restants résolus, puis les hausses
+indépendantes autorisées. Le moteur commande lui-même la borne.
+
+1. Objet JSON valide, sans texte parasite ni clé dupliquée, ≤64 Kio.
+2. Identifiant connu et pilotable ; interdiction des bornes étrangères.
+3. Nombre fini, arrondi à l'inférieur (`12.9 → 12`), chaînes, booléens,
+   NaN et infinis rejetés. Minimum/maximum vérifiés après arrondi.
+4. Baisse uniquement si elle réduit un excès effectif sur au moins une phase.
+5. Hausse uniquement si `can_restore`, sans dépasser le nominal mémorisé
+   ni le maximum ; plafonnement par le moteur. Redémarrage via minimum.
+6. Budget cumulatif pour toutes les phases concernées : deux mono demandant
+   +4 A sur la même phase avec 6 A disponibles ne peuvent l'obtenir toutes deux.
+7. Aucune hausse pendant une attente physique, sur une phase affectée par
+   délestage, ni avec une marge inférieure à 1 A. Une hausse par phase et
+   cycle, grande marge jusqu'à 80 % de la limite puis pas de 4 A maximum.
+8. Propositions incohérentes rejetées individuellement et journalisées ;
+   erreur globale, timeout ou absence de Jinja : stratégie Python seule.
+9. Repli : équilibrer les courants par pas de 1 A, à égalité privilégier la
+   couverture des phases surchargées puis le mono. Si les minima ne
+   suffisent pas, arrêter des bornes nécessaires. Une charge externe seule
+   au-dessus de la limite est insoluble et doit être journalisée.
+10. Vérifier les confirmations et recalculer à partir des mesures suivantes.
+    Aucune nouvelle commande incompatible sur une borne non confirmée.
+    En cas de nouveau dépassement, un ordre déjà accepté peut être durci.
+
+### Exemples complets protégés et téléchargeables
+
+- [Optimisation maximale](custom_components/ev_load_manager/examples/optimisation_maximale.jinja) :
+  équilibrage des intensités par borne, priorité aux phases en surcharge,
+  mono à égalité ; reprise des faibles consignes et redémarrage.
+- [Gros consommateurs](custom_components/ev_load_manager/examples/gros_consommateurs.jinja) :
+  classer par somme des trois intensités effectives, réduire de 1 A le plus
+  gros consommateur pouvant soulager une phase surchargée, reclasser.
+  Une tri à 16 A (48 A cumulés) précède une mono à 32 A. En reprise,
+  privilégier les gros consommateurs et les redémarrages.
+
+## 6. Sécurité, fonctions autorisées et tests
+
+Les imports et modifications sont analysés et compilés immédiatement.
+Les références HA (`states`, `state_attr`, `hass`, services), imports/include,
 accès privés et appels arbitraires sont interdits, même dans une branche morte.
-Seuls les helpers purs (`namespace`, `dict`, `range`, `budget_ok`, macros et
-méthodes de lecture de dictionnaires) et une liste de filtres de calcul/tri/JSON
-sont autorisés. Le bac à sable immutable ne reçoit aucun objet HA. Les
-variables sont strictes et les données de sortie toujours contrôlées.
-Les limites de taille, de boucles et de temps réduisent le risque de calcul
-excessif. Le délai de 250 ms arrête l'attente du contrôleur mais ne tue pas une
-tâche Python déjà en exécution ; utiliser des boucles bornées, sans récursion
-ni code extérieur non vérifié. Réservé à un administrateur HA de confiance.
+Helpers purs : `namespace`, `dict`, `range`, `budget_ok()`, macros et méthodes
+de lecture de dictionnaires. Filtres : tojson, int, float, round, min, max,
+sum, length, sort, list, map, selectattr, rejectattr, default, abs, first, last.
+Pour les pas entiers utiliser `round(0,"ceil") | int` ou
+`round(0,"floor") | int`. Les deux exemples rendent un plan partiel au besoin
+avec le budget coopératif de 150 ms ; le moteur termine le calcul. Le timeout
+250 ms arrête l'attente du contrôleur mais ne tue pas une tâche Python déjà en
+exécution ; utiliser des boucles bornées, sans récursion ni code extérieur.
 
-## Banc de test
-
-Tester 12 cas reproductibles, quatre de baisse, quatre de hausse et quatre
-mixtes, à partir de la topologie, minima, maxima et limite de l'installation.
-Une installation tout triphasée peut ne pas permettre de hausse indépendante
-pendant une baisse. Le rapport JSON distingue les scénarios non réalisables,
-propositions, rejets, plan consolidé, excès résiduels et taux d'utilisation.
-Aucune commande réelle, même en dehors d'un parking simulé.
+Dans Paramétrage, sélectionner une stratégie et cliquer **Tester (12 cas)**.
+Quatre cas de baisse, quatre de hausse, quatre mixtes, générés selon la
+topologie, minima, maxima et limite réelle de l'installation.
+Le seed et un rapport JSON permettent de reproduire les entrées, propositions,
+rejets, plan final, excès résiduels et taux d'utilisation. Les cas non
+réalisables sont distingués ; aucune commande physique n'est envoyée.
+Tester puis activer. Télécharger une copie avant d'éditer une stratégie.

@@ -8,7 +8,7 @@ from math import isfinite
 from time import monotonic
 from uuid import uuid4
 
-from .limits import resolve_limits
+from .limits import resolve_limits, valid_limit
 from .const import (
     CONF_CONTROL, CONF_CURRENT_PREFIX, CONF_MAX, CONF_MIN,
     CONF_SETPOINT, CONF_START, CONF_STOP, CONF_THRESHOLD_PREFIX, CONF_LIMIT_ENTITY, PHASES,
@@ -109,7 +109,7 @@ def capture(hass, entry, read_current, *, include_audit=True):
         "simulated": bool(entry.data.get("simulator_entry_id")),
         "phase_entities": phase_entities,
         "limit_entity": config.get(CONF_LIMIT_ENTITY),
-        "fixed_limits_a": {p: _finite(controller._options().get(CONF_THRESHOLD_PREFIX+p)) for p in PHASES},
+        "fixed_limits_a": {p: valid_limit(controller._options().get(CONF_THRESHOLD_PREFIX+p)) for p in PHASES},
         "rows": rows, "efficiency_percent": efficiency,
         **{p + "_current_a": currents[p] for p in PHASES},
         **{p + "_threshold_a": limits[p] for p in PHASES},
@@ -177,7 +177,7 @@ async def apply_manual(hass, entry, kind, target, value, read_current):
         if controller._stopping:
             raise CommandError("unavailable", "Installation is reloading")
         if kind == "limit":
-            if target not in (*PHASES, "all") or not 0.1 <= value <= 10000:
+            if target not in (*PHASES, "all") or not (1 <= value <= 10000 and float(value).is_integer()):
                 raise CommandError("invalid_limit", "Invalid phase limit")
             config = controller._options()
             if config.get(CONF_LIMIT_ENTITY):
@@ -187,7 +187,7 @@ async def apply_manual(hass, entry, kind, target, value, read_current):
             if all(float(old) == value for old in old_values.values()):
                 return
             previous = dict(controller.manual_limits)
-            controller.manual_limits.update(dict.fromkeys(keys, value))
+            controller.manual_limits.update(dict.fromkeys(keys, int(value)))
             try:
                 await controller._persist()
             except Exception:

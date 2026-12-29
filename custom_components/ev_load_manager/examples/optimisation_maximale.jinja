@@ -2,12 +2,12 @@
 description: Équilibrer les intensités par borne par pas de 1 A, privilégier la couverture des phases surchargées puis le monophasé à égalité. En remontée, privilégier les bornes redémarrables puis les plus faibles consignes. Le repli sécurise et complète le plan. Objectif : taux d’utilisation élevé sans dépasser la limite.
 #}
 {%- set ns = namespace(targets=[], rows=[], remaining=[], budget=[], claimed=[]) -%}
-{%- set eps = 0.00001 -%}
+{%- set eps = 0.000000001 -%}
 {%- for p in phases -%}
-  {%- set ns.remaining = ns.remaining + [[p, phases[p].reduce_a]] -%}
+  {%- set ns.remaining = ns.remaining + [[p, [0, phases[p].currents_a - phases[p].limit_a] | max]] -%}
 {%- endfor -%}
 {%- for c in chargers if c.editable -%}
-  {%- set ns.rows = ns.rows + [[c.id, {"c": c, "setpoint": c.setpoint_a, "draws": c.projected_a}]] -%}
+  {%- set ns.rows = ns.rows + [[c.id, {"c": c, "setpoint": c.setpoint_a, "draws": c.currents_a}]] -%}
 {%- endfor -%}
 {%- set ns.rows = dict(ns.rows) -%}
 {%- set ns.remaining = dict(ns.remaining) -%}

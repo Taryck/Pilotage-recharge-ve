@@ -92,14 +92,14 @@ def selected_policy(options):
     return compile_source(source_for(options, name)) if name else None
 
 
-def scenarios(rows, limits, seed, count=12, reserve=.7):
+def scenarios(rows, limits, seed, count=12, reserve=0.0):
     """Virtual cases based on configured phases and hardware min/max.
 
     No runtime, services, callbacks or persistence. At least six decreases
     and six increases; choose a reproducible seed. Impossible cases reported.
     """
     rng = Random(seed)
-    if count < 10 or count > 40 or not rows or any(limits.get(p) is None for p in PHASES):
+    if count < 10 or count > 40 or not rows or any(limits.get(p) is None for p in PHASES) or sum(limits.values()) <= 0:
         raise ValueError('Need configured chargers, known limits and 10–40 cases')
     usable = [r for r in rows if r['phases'] and r['max_a'] > r['min_a'] >= 0]
     if not usable:
@@ -145,7 +145,6 @@ def scenarios(rows, limits, seed, count=12, reserve=.7):
         if mode == 'restore':
             background = {p: min(background[p], max(0., limits[p] - sums[p] - reserve - 1)) for p in PHASES}
             totals = {p: sums[p] + background[p] for p in PHASES}
-        targets = {p: max(0, limits[p] - reserve) if totals[p] > limits[p] else limits[p] for p in PHASES}
         margin = {p: limits[p] - totals[p] for p in PHASES}
         candidates = []
         if mode in ('restore','mixed'):
@@ -158,16 +157,16 @@ def scenarios(rows, limits, seed, count=12, reserve=.7):
                               floor(c.setpoint + min(margin[p] - reserve for p in used)))
                 if ceiling > c.setpoint:
                     candidates.append(RecoveryCandidate(c.identifier, used, c.setpoint, int(ceiling), nominal[c.identifier], int(c.minimum)))
-        ctx = regulation_context(totals=totals, projected_totals=totals, limits=limits,
-                    planning_limits=targets, chargers=chargers, projected=chargers, unavailable_ids=set(),
+        ctx = regulation_context(projected_totals=totals, limits=limits,
+                    projected=chargers, unavailable_ids=set(), topology=topology,
                     names={r['id']: r['name'] for r in rows}, candidates=candidates)
         yield ctx, chargers, candidates, margin, mode
 
 
-def evaluate_case(case, proposed, reserve=.7):
+def evaluate_case(case, proposed, reserve=0.0):
     ctx, chargers, candidates, margin, scenario = case
     limits = {p: ctx['phases'][p]['limit_a'] for p in PHASES}
-    totals = {p: ctx['phases'][p]['projected_a'] for p in PHASES}
+    totals = {p: ctx['phases'][p]['currents_a'] for p in PHASES}
     lower, upper, _ = split_proposal(ctx, proposed)
     plan, increases, rejected = plan_adjustments(ctx, chargers, candidates, margin, reserve=reserve, proposal=proposed)
     reference, reference_up, _ = plan_adjustments(ctx, chargers, candidates, margin, reserve=reserve)
@@ -177,13 +176,13 @@ def evaluate_case(case, proposed, reserve=.7):
         for p in by_id[sid].phases:
             after[p] += by_id[sid].gain(target)
     residual = {p: max(0, after[p]-limits[p]) for p in PHASES}
-    feasible = (not any(reference.remaining[p] > limits[p]-ctx['phases'][p]['target_a']+1e-5 for p in PHASES)
+    feasible = (not any(reference.remaining[p] > 1e-9 for p in PHASES)
                 and (scenario != 'restore' or bool(reference_up)))
     standalone = {p: max(0., totals[p] - sum(max(0, c.currents[p]-lower[c.identifier]) for c in chargers if c.identifier in lower) - limits[p]) for p in PHASES}
     return {'mode': scenario, 'input': ctx, 'proposed': proposed,
             'accepted': {sid: value for sid,value in {**lower,**upper}.items() if sid not in rejected},
             'rejected': rejected, 'final': {**plan.targets, **increases}, 'stops': list(plan.stops),
             'after_a': after, 'residual_a': residual, 'standalone_residual_a':standalone,
-            'feasible': feasible, 'pass': bool(feasible and not rejected and not any(v > 1e-5 for v in residual.values())),
+            'feasible': feasible, 'pass': bool(feasible and not rejected and not any(v > 1e-9 for v in residual.values())),
             'efficiency_before': 100*sum(totals.values())/sum(limits.values()),
             'efficiency_after':100*sum(after.values())/sum(limits.values())}

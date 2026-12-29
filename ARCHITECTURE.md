@@ -18,6 +18,51 @@ flowchart LR
   D --> C
 ```
 
+## Cinématique de décision et de confirmation
+
+```mermaid
+flowchart TD
+    collecte["Collecte des mesures et des bornes"] --> projection["Calcul des courants effectifs : mesures + effets des commandes engagées"]
+    projection --> depassement{"Au moins une phase au-dessus de sa limite ?"}
+    depassement -- Oui --> strategie
+    depassement -- Non --> attente_confirmation{"Commandes ou rampes encore en cours ?"}
+    attente_confirmation -- Oui --> attente["Attente non bloquante"]
+    attente_confirmation -- Non --> marge{"Au moins 1 A disponible et borne bridée ?"}
+    marge -- Non --> fin["Fin du traitement"]
+    marge -- Oui --> stabilisation{"Délai de stabilisation écoulé ?"}
+    stabilisation -- Non --> attente
+    stabilisation -- Oui --> changement{"Dernière tentative sans hausse possible et aucune variation notable ?"}
+    changement -- Oui --> attente_changement["Attendre une variation ≥ 1 A ou un changement de configuration / état"]
+    changement -- Non --> strategie
+    attente --> collecte
+    attente_changement --> collecte
+    strategie["Stratégie Jinja sélectionnée (un seul jeu currents_a)"]
+    strategie --> propositions["Propositions de consignes"]
+    propositions --> repli["Calculateur de repli"]
+    repli --> resultat["Plan définitif unique"]
+    resultat --> action_possible{"Commande à envoyer ?"}
+    action_possible -- Oui --> commandes["Commandes aux bornes"]
+    commandes --> confirmation["Contrôle des confirmations"]
+    confirmation --> collecte
+    action_possible -- Non --> memoriser["Mémoriser l'échec de remontée, si applicable"]
+    memoriser --> fin
+```
+
+Le contrôleur conserve mesures et prévisions **en interne**. Une seule série de
+courants effectifs est fournie au Jinja (`currents_a`). Un dépassement
+prévisionnel interrompt toute attente ; les commandes déjà engagées évitent
+de réduire deux fois pour le même dépassement. Tant que les confirmations
+physiques ne sont pas obtenues, aucune nouvelle augmentation n'est engagée.
+Si aucune commande n'est en attente, une hausse sur une phase indépendante
+stable peut être décidée avec une baisse sur une autre phase. La limite
+entière est stricte ; aucun seuil de dépassement supplémentaire n'est ajouté.
+La fenêtre cible est [limite - 1 A, limite], sous réserve de la capacité réelle
+et de la granularité des bornes. Les événements réels imprévisibles peuvent
+temporairement dépasser la limite : l'automate réagit mais n'est pas une
+protection électrique. Après une tentative sans augmentation, une variation
+cumulée d'au moins 1 A par rapport à cette tentative (ou changement d'état,
+de consigne, de configuration ou de limite) autorise un nouveau calcul.
+
 | Fichier | Responsabilité | Ne doit pas faire |
 |---|---|---|
 | `__init__.py` | Lifecycle d'une config entry, chargement/stockage snapshots et stratégie, plateformes | Décider une consigne |
@@ -46,7 +91,7 @@ Pour un parking virtuel :
 
 Contrat détaillé : [STRATEGIES.md](STRATEGIES.md). Le Jinja est une fonction de décision sur des données immuables ; pas une automatisation HA. Le planner filtre, complète et le contrôleur commande. Le catalogue est sauvegardé dans les options de la config entry HA, pas dans un fichier global. Les deux exemples sont immuables. Les simulations de test dans le manager ne sont que des instantanés synthétiques sans appels HA, distinctes du vrai simulateur de parking qui simule les rampes et l'énergie.
 
-Tests : `tests/test_planner*.py`, `tests/test_strategy_v2.py`, `tests/test_controller.py` (runtime fake), `tests/test_dashboard_frontend.cjs` (Chromium), `tests/ha_smoke.py`, `tests/test_paired_simulator.py` avec le dépôt Charging-Station-Simulator. Tester le moteur pur et le contrat inter-dépôts avant toute validation matérielle.
+Tests : `tests/test_planner*.py`, `tests/test_strategy_api.py`, `tests/test_controller.py` (runtime fake), `tests/test_dashboard_frontend.cjs` (Chromium), `tests/ha_smoke.py`, `tests/test_paired_simulator.py` avec le dépôt Charging-Station-Simulator. Tester le moteur pur et le contrat inter-dépôts avant toute validation matérielle.
 
 ## Retrait du simulateur historique
 
